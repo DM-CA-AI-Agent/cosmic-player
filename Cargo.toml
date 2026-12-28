@@ -43,11 +43,11 @@ path = "../cosmic-gpui"
 
 [dependencies.gpui]
 git = "https://github.com/DM-CA-AI-Agent/gpui"
-rev = "9ad5df74c1f58dd61690dad599a6ca1905c51f5d"
+rev = "722d2d5dae322eef0113fd54f5fcdf5746791f36"
 
 [dependencies.gpui_platform]
 git = "https://github.com/DM-CA-AI-Agent/gpui"
-rev = "9ad5df74c1f58dd61690dad599a6ca1905c51f5d"
+rev = "722d2d5dae322eef0113fd54f5fcdf5746791f36"
 features = ["font-kit", "x11"]
 
 [dependencies.cosmic-config]
