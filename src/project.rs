@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use cosmic::widget;
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 use std::{fs, io};
@@ -46,32 +45,10 @@ impl ProjectNode {
         })
     }
 
-    pub fn icon(&self, size: u16) -> Option<widget::icon::Icon> {
-        match self {
-            //TODO: different icon for project root?
-            Self::Folder { open, .. } => Some(if *open {
-                widget::icon::from_name("go-down-symbolic")
-                    .size(size)
-                    .into()
-            } else {
-                widget::icon::from_name("go-next-symbolic")
-                    .size(size)
-                    .into()
-            }),
-            Self::File { .. } => None,
-        }
-    }
-
     pub fn name(&self) -> &str {
         match self {
             Self::Folder { name, .. } => name,
             Self::File { name, .. } => name,
-        }
-    }
-
-    pub fn flip_open(&mut self) {
-        if let Self::Folder { open, .. } = self {
-            *open = !*open;
         }
     }
 }

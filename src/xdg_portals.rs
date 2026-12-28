@@ -35,23 +35,25 @@ pub async fn inhibit(mut signal: Receiver<bool>) -> ashpd::Result<()> {
         // Copying the bool is important or else we would needlessly hold the lock below.
         let should_inhibit = *signal.borrow_and_update();
 
-        if should_inhibit
-            && let Some(inhibit_handle) = proxy
-                .inhibit(None, INHIBIT_FLAGS, "")
-                .await
-                .inspect_err(|e| warn!("Failed to call inhibit portal endpoint: {e}"))
-                .ok()
+        if !should_inhibit {
+            continue;
+        }
+        let handle = proxy
+            .inhibit(None, INHIBIT_FLAGS, "")
+            .await
+            .inspect_err(|e| warn!("Failed to call inhibit portal endpoint: {e}"))
+            .ok();
+
+        // Wait for playback to stop, even if the call failed, so that a missing
+        // portal is asked once per playback and not in a busy loop.
+        let _ = signal.wait_for(|&status| !status).await;
+        if let Some(handle) = handle
+            && let Err(e) = handle.close().await
         {
-            // We don't have to check the bool because it's already checked to be false in the
-            // closure. We also don't have to break on error because the next iteration of the loop
-            // would break anyway.
-            let _ = signal.wait_for(|&status| !status).await;
-            if let Err(e) = inhibit_handle.close().await {
-                // This should only happen if the inhibit portal silently fails which GTK (and
-                // others!) apparently do.
-                warn!("Removing the inhibitor failed: {e}");
-                break;
-            }
+            // This should only happen if the inhibit portal silently fails which GTK (and
+            // others!) apparently do.
+            warn!("Removing the inhibitor failed: {e}");
+            break;
         }
     }
 

@@ -143,7 +143,7 @@ pub fn print_help() -> ! {
 System76 <info@system76.com>
 
 Designed for the COSMIC™ desktop environment, cosmic-player is a
-libcosmic-based multimedia player for music and videos.
+GPUI-based multimedia player for music and videos.
 
 Project home page: https://github.com/pop-os/cosmic-player
 

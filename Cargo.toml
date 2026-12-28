@@ -2,7 +2,7 @@
 name = "cosmic-player"
 version = "1.12.0"
 edition = "2024"
-rust-version = "1.93"
+rust-version = "1.100"
 
 [build-dependencies]
 vergen = { version = "8", features = ["git", "gitcl"] }
@@ -10,11 +10,16 @@ xdgen = "0.1"
 
 [dependencies]
 ashpd = { version = "0.12", optional = true }
+gstreamer = "0.25"
+gstreamer-app = "0.25"
+gstreamer-pbutils = "0.25"
 gstreamer-tag = "0.25"
+gstreamer-video = "0.25"
+futures = "0.3"
 image = "0.25"
 serde = { version = "1", features = ["serde_derive"] }
 tempfile = "3"
-tokio = { version = "1", features = ["sync"] }
+tokio = { version = "1", features = ["sync", "rt-multi-thread", "time"] }
 url = { version = "2", features = ["serde"] }
 # CLI arguments
 clap_lex = "1.1"
@@ -31,15 +36,24 @@ rust-embed = "8"
 env_logger = "0.11"
 log = "0.4"
 
-[dependencies.iced_video_player]
-git = "https://github.com/wash2/iced_video_player.git"
-branch = "iced-rebase"
-default-features = false
+# GPUI and the shared COSMIC widgets. `cosmic-gpui` lives in cosmic-epoch-gpui, so
+# this component builds from inside that checkout.
+[dependencies.cosmic-gpui]
+path = "../cosmic-gpui"
 
-[dependencies.libcosmic]
+[dependencies.gpui]
+git = "https://github.com/DM-CA-AI-Agent/gpui"
+rev = "9ad5df74c1f58dd61690dad599a6ca1905c51f5d"
+
+[dependencies.gpui_platform]
+git = "https://github.com/DM-CA-AI-Agent/gpui"
+rev = "9ad5df74c1f58dd61690dad599a6ca1905c51f5d"
+features = ["font-kit", "x11"]
+
+[dependencies.cosmic-config]
 git = "https://github.com/pop-os/libcosmic.git"
 default-features = false
-features = ["advanced-shaping", "tokio", "winit", "multi-window"]
+features = ["macro"]
 
 [dependencies.mpris-server]
 version = "0.10"
@@ -51,24 +65,12 @@ fork = "0.7"
 
 [features]
 default = ["mpris-server", "xdg-portal", "wgpu", "wayland"]
-xdg-portal = ["ashpd", "libcosmic/xdg-portal"]
-wgpu = ["iced_video_player/wgpu", "libcosmic/wgpu"]
-wayland = ["libcosmic/wayland"]
+xdg-portal = ["ashpd"]
+# `wgpu` no longer changes anything. It stays so that existing packaging commands
+# keep working.
+wgpu = []
+wayland = ["gpui_platform/wayland"]
 
 [profile.release-with-debug]
 inherits = "release"
 debug = true
-
-# [patch.'https://github.com/wash2/iced_video_player']
-# iced_video_player = { path = "../iced_video_player" }
-
-# [patch.'https://github.com/pop-os/libcosmic']
-# libcosmic = { path = "../libcosmic" }
-# cosmic-config = { path = "../libcosmic/cosmic-config" }
-# cosmic-theme = { path = "../libcosmic/cosmic-theme" }
-# libcosmic = { git = "https://github.com/pop-os/libcosmic//", branch = "theme-v2" }
-# cosmic-config = { git = "https://github.com/pop-os/libcosmic//", branch = "theme-v2" }
-# cosmic-theme = { git = "https://github.com/pop-os/libcosmic//", branch = "theme-v2" }
-# iced_core = { git = "https://github.com/pop-os/libcosmic//", branch = "theme-v2" }
-# iced_wgpu = { git = "https://github.com/pop-os/libcosmic//", branch = "theme-v2" }
-# iced_renderer = { git = "https://github.com/pop-os/libcosmic//", branch = "theme-v2" }

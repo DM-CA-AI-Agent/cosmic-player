@@ -1,37 +1,38 @@
 // Copyright 2023 System76 <info@system76.com>
 // SPDX-License-Identifier: GPL-3.0-only
 
-use cosmic::app::{Core, Settings, Task};
-use cosmic::command::set_theme;
-use cosmic::cosmic_config::{self, CosmicConfigEntry};
-use cosmic::iced::event::{self, Event};
-use cosmic::iced::keyboard::key::Physical;
-use cosmic::iced::keyboard::{Event as KeyEvent, Key, Modifiers};
-use cosmic::iced::mouse::{Event as MouseEvent, ScrollDelta};
-use cosmic::iced::window::{self, set_mode};
-use cosmic::iced::{
-    Alignment, Background, Border, Color, ContentFit, Length, Limits, Subscription,
+use cosmic_config::CosmicConfigEntry;
+use cosmic_gpui::{
+    Button, ButtonKind, CosmicTheme, MenuState, Slider, header_bar, icon_button, menu_bar, radius,
+    resize_edges, rgba, window_frame,
 };
-use cosmic::widget::menu::action::MenuAction;
-use cosmic::widget::{self, Slider, nav_bar, segmented_button};
-use cosmic::{Application, ApplicationExt, Element, action, cosmic_theme, executor, font, theme};
-use iced_video_player::gst::prelude::*;
-use iced_video_player::{Position, Video, VideoPlayer, gst, gst_pbutils};
-use std::any::TypeId;
-use std::collections::HashMap;
+use futures::StreamExt;
+use futures::channel::mpsc;
+use gpui::prelude::*;
+use gpui::{
+    Action, App, AssetSource, Bounds, Context, Div, Entity, FocusHandle, Focusable, IntoElement,
+    KeyBinding, MouseButton, ObjectFit, PathPromptOptions, QuitMode, RenderImage, ScrollDelta,
+    ScrollEvent, SharedString, Stateful, Task, Window, WindowBounds, WindowDecorations,
+    WindowOptions, actions, div, img, px, size, svg,
+};
+use gst::prelude::*;
+use gstreamer as gst;
+use gstreamer_pbutils as gst_pbutils;
+use std::borrow::Cow;
+use std::error::Error;
 use std::ffi::{CStr, CString};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use std::{fs, process, thread};
-use tokio::sync::mpsc;
+use tokio::runtime::Handle;
 
 use crate::config::{CONFIG_VERSION, Config, ConfigState, RepeatState};
-use crate::key_bind::{KeyBind, key_binds};
 use crate::project::ProjectNode;
+use crate::video::{OpenError, Video, VideoEvent};
 
 mod argparse;
 mod config;
-mod key_bind;
 mod localize;
 mod menu;
 #[cfg(feature = "mpris-server")]
@@ -42,209 +43,87 @@ mod video;
 #[cfg(feature = "xdg-portal")]
 mod xdg_portals;
 
+const APP_ID: &str = "com.system76.CosmicPlayer";
+/// The key context of the window.
+const CONTEXT: &str = "Player";
+
 static CONTROLS_TIMEOUT: Duration = Duration::new(2, 0);
 
 const GST_PLAY_FLAG_VIDEO: i32 = 1 << 0;
 const GST_PLAY_FLAG_AUDIO: i32 = 1 << 1;
 const GST_PLAY_FLAG_TEXT: i32 = 1 << 2;
 
-const JUMP_BACKWARD_ICON: &[u8] =
-    include_bytes!("../res/icons/hicolor/16x16/apps/jump-backward-10-symbolic.svg");
+const SPEEDS: [f64; 7] = [0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.25];
 
-const JUMP_FORWARD_ICON: &[u8] =
-    include_bytes!("../res/icons/hicolor/16x16/apps/jump-forward-10-symbolic.svg");
+actions!(
+    player,
+    [
+        AbRepeat,
+        Dismiss,
+        FileClearRecents,
+        FileClose,
+        FileOpen,
+        FolderClearRecents,
+        FolderOpen,
+        Fullscreen,
+        NextFrame,
+        PlayPause,
+        PreviousFrame,
+        Quit,
+        SeekBackward,
+        SeekForward,
+    ]
+);
 
-const PLAYBACK_SPEED_ICON: &[u8] =
-    include_bytes!("../res/icons/hicolor/16x16/apps/playback-speed-symbolic.svg");
+#[derive(Action, Clone, Debug, PartialEq)]
+#[action(namespace = player, no_json)]
+pub struct FileOpenRecent(pub usize);
 
-use std::error::Error;
+#[derive(Action, Clone, Debug, PartialEq)]
+#[action(namespace = player, no_json)]
+pub struct FolderClose(pub usize);
 
-fn language_name(code: &str) -> Option<String> {
-    let code_c = CString::new(code).ok()?;
-    let name_c = unsafe {
-        //TODO: export this in gstreamer_tag
-        let name_ptr = gstreamer_tag::ffi::gst_tag_get_language_name(code_c.as_ptr());
-        if name_ptr.is_null() {
-            return None;
-        }
-        CStr::from_ptr(name_ptr)
-    };
-    let name = name_c.to_str().ok()?;
-    Some(name.to_string())
+#[derive(Action, Clone, Debug, PartialEq)]
+#[action(namespace = player, no_json)]
+pub struct FolderOpenRecent(pub usize);
+
+fn bind_keys(cx: &mut App) {
+    let context = Some(CONTEXT);
+    cx.bind_keys([
+        KeyBinding::new("f", Fullscreen, context),
+        KeyBinding::new("alt-enter", Fullscreen, context),
+        KeyBinding::new("space", PlayPause, context),
+        KeyBinding::new("left", SeekBackward, context),
+        KeyBinding::new("right", SeekForward, context),
+        KeyBinding::new(".", NextFrame, context),
+        KeyBinding::new(",", PreviousFrame, context),
+        KeyBinding::new("a", AbRepeat, context),
+        KeyBinding::new("escape", Dismiss, context),
+    ]);
 }
 
-fn seek(video: &mut Video, position: impl Into<Position>, accurate: bool) {
-    if let Err(err) = video.seek(position, accurate) {
-        log::warn!("failed to seek: {err}");
-    }
-}
+/// The icons this app brings with it.
+struct Assets;
 
-fn get_framerate(video: &Video) -> Option<f64> {
-    let pipeline = video.pipeline();
-    let video_sink: gst::Element = pipeline.property("video-sink");
-    let binding = video_sink.pads();
-    let pad = binding.first()?;
-    let caps = pad.current_caps()?;
-    let structure = caps.structure(0)?;
-    let framerate = structure.get::<gst::Fraction>("framerate").ok()?;
-    positive_framerate(framerate)
-}
-
-fn positive_framerate(framerate: gst::Fraction) -> Option<f64> {
-    if framerate.numer() <= 0 || framerate.denom() <= 0 {
-        return None;
-    }
-
-    let fps = framerate.numer() as f64 / framerate.denom() as f64;
-    fps.is_finite().then_some(fps)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::positive_framerate;
-    use iced_video_player::gst;
-
-    #[test]
-    fn variable_framerate_uses_fallback() {
-        assert_eq!(positive_framerate(gst::Fraction::new(0, 1)), None);
-    }
-
-    #[test]
-    fn fixed_framerate_is_preserved() {
-        assert_eq!(positive_framerate(gst::Fraction::new(30, 1)), Some(30.0));
-    }
-}
-
-/// Runs application with these settings
-#[rustfmt::skip]
-fn main() -> Result<(), Box<dyn Error>> {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
-
-    let args = argparse::parse();
-
-    if let Some(output) = args.thumbnail_opt {
-        let Some(input) = args.url_opt else {
-            log::error!("thumbnailer can only handle exactly one URL");
-            process::exit(1);
+impl AssetSource for Assets {
+    fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
+        let bytes: &[u8] = match path {
+            "jump-backward" => {
+                include_bytes!("../res/icons/hicolor/16x16/apps/jump-backward-10-symbolic.svg")
+            }
+            "jump-forward" => {
+                include_bytes!("../res/icons/hicolor/16x16/apps/jump-forward-10-symbolic.svg")
+            }
+            "playback-speed" => {
+                include_bytes!("../res/icons/hicolor/16x16/apps/playback-speed-symbolic.svg")
+            }
+            _ => return Ok(None),
         };
-
-        match thumbnail::main(&input, &output, args.size_opt) {
-            Ok(()) => process::exit(0),
-            Err(err) => {
-                log::error!("failed to thumbnail '{}': {}", input, err);
-                process::exit(1);
-            }
-        }
+        Ok(Some(Cow::Borrowed(bytes)))
     }
 
-    #[cfg(all(unix, not(target_os = "redox")))]
-    match fork::daemon(true, true) {
-        Ok(fork::Fork::Child) => (),
-        Ok(fork::Fork::Parent(_child_pid)) => process::exit(0),
-        Err(err) => {
-            eprintln!("failed to daemonize: {:?}", err);
-            process::exit(1);
-        }
-    }
-
-    localize::localize();
-
-    let config = match cosmic_config::Config::new(App::APP_ID, CONFIG_VERSION) {
-        Ok(config_handler) => {
-            match Config::get_entry(&config_handler) {
-                Ok(ok) => ok,
-                Err((errs, config)) => {
-                    log::error!("errors loading config: {:?}", errs);
-                    config
-                }
-            }
-        }
-        Err(err) => {
-            log::error!("failed to create config handler: {}", err);
-            Config::default()
-        }
-    };
-
-    let (config_state_handler, config_state) =
-        match cosmic_config::Config::new_state(App::APP_ID, CONFIG_VERSION) {
-            Ok(config_state_handler) => {
-                let config_state = ConfigState::get_entry(&config_state_handler).unwrap_or_else(
-                    |(errs, config_state)| {
-                        log::info!("errors loading config_state: {:?}", errs);
-                        config_state
-                    },
-                );
-                (Some(config_state_handler), config_state)
-            }
-            Err(err) => {
-                log::error!("failed to create config_state handler: {}", err);
-                (None, ConfigState::default())
-            }
-        };
-
-    let mut settings = Settings::default();
-    settings = settings.theme(config.app_theme.theme());
-    settings = settings.size_limits(Limits::NONE.min_width(360.0).min_height(180.0));
-
-
-    let flags = Flags {
-        config,
-        config_state_handler,
-        config_state,
-        url_opt: args.url_opt,
-        urls: args.urls,
-    };
-    cosmic::app::run::<App>(settings, flags)?;
-
-    Ok(())
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Action {
-    FileClose,
-    FileOpen,
-    FileClearRecents,
-    FileOpenRecent(usize),
-    FolderClose(usize),
-    FolderOpen,
-    FolderClearRecents,
-    FolderOpenRecent(usize),
-    Fullscreen,
-    PlayPause,
-    PlayPrev,
-    PlayNext,
-    SeekBackward,
-    SeekForward,
-    NextFrame,
-    PreviousFrame,
-    AbRepeat,
-    WindowClose,
-}
-
-impl MenuAction for Action {
-    type Message = Message;
-
-    fn message(&self) -> Message {
-        match self {
-            Self::FileClose => Message::FileClose,
-            Self::FileOpen => Message::FileOpen,
-            Self::FileClearRecents => Message::FileClearRecents,
-            Self::FileOpenRecent(index) => Message::FileOpenRecent(*index),
-            Self::FolderClose(index) => Message::FolderClose(*index),
-            Self::FolderOpen => Message::FolderOpen,
-            Self::FolderClearRecents => Message::FolderClearRecents,
-            Self::FolderOpenRecent(index) => Message::FolderOpenRecent(*index),
-            Self::Fullscreen => Message::Fullscreen,
-            Self::PlayPause => Message::PlayPause,
-            Self::PlayPrev => Message::PlayPrev,
-            Self::PlayNext => Message::PlayNext,
-            Self::SeekBackward => Message::SeekRelative(-10.0),
-            Self::SeekForward => Message::SeekRelative(10.0),
-            Self::NextFrame => Message::NextFrame,
-            Self::PreviousFrame => Message::PreviousFrame,
-            Self::AbRepeat => Message::AbRepeat,
-            Self::WindowClose => Message::WindowClose,
-        }
+    fn list(&self, _: &str) -> gpui::Result<Vec<SharedString>> {
+        Ok(Vec::new())
     }
 }
 
@@ -258,7 +137,7 @@ pub struct Flags {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum DropdownKind {
+enum DropdownKind {
     Audio,
     Speed,
     Subtitle,
@@ -293,94 +172,51 @@ pub enum MprisEvent {
     State(MprisState),
 }
 
-#[derive(Clone, Debug)]
-pub struct TextCode {
-    pub id: Option<i32>,
-    pub name: String,
-}
-
-impl AsRef<str> for TextCode {
-    fn as_ref(&self) -> &str {
-        self.name.as_str()
-    }
-}
-
-/// Messages that are used specifically by our [`App`].
-#[derive(Clone, Debug)]
-pub enum Message {
-    Config(Config),
-    ConfigState(ConfigState),
-    DropdownToggle(DropdownKind),
-    DurationChanged(Duration),
-    FileClose,
-    FileLoad(url::Url),
-    FileOpen,
-    FileClearRecents,
-    FileOpenRecent(usize),
-    FolderClose(usize),
-    FolderLoad(PathBuf),
-    FolderOpen,
-    FolderClearRecents,
-    FolderOpenRecent(usize),
-    MultipleLoad(Vec<url::Url>),
-    Fullscreen,
-    Key(Modifiers, Physical, Key),
-    AudioCode(usize),
-    AudioToggle,
-    AudioVolume(f64),
-    TextCode(usize),
+/// What other programs ask of the player, over MPRIS.
+#[derive(Clone, Copy, Debug)]
+pub enum Command {
+    Next,
+    Previous,
     Pause,
     Play,
     PlayPause,
-    RepeatToggled(RepeatState),
-    Scrolled(ScrollDelta),
-    Seek(f64),
-    SeekRelative(f64),
-    SeekRelease,
-    PlayPrev,
-    PlayNext,
-    NextFrame,
-    PreviousFrame,
-    EndOfStream,
-    PlaybackError,
-    MissingPlugin(gst::Message),
-    MprisChannel(
-        Box<MprisMeta>,
-        MprisState,
-        mpsc::UnboundedSender<MprisEvent>,
-    ),
-    NewFrame,
-    Reload,
-    AbRepeat,
-    VideoAreaClick,
-    PlaybackSpeed(f64),
-    ShowControls,
-    ControlsHoverEnter,
-    ControlsHoverExit,
-    SystemThemeModeChange(cosmic_theme::ThemeMode),
-    WindowClose,
+    Repeat(RepeatState),
+    Volume(f64),
 }
 
-/// The [`App`] stores application-specific state.
-pub struct App {
-    core: Core,
+#[derive(Clone, Debug)]
+struct TextCode {
+    id: Option<i32>,
+    name: String,
+}
+
+/// A line of the sidebar.
+struct Item {
+    node: ProjectNode,
+    indent: u16,
+}
+
+struct Player {
     flags: Flags,
+    runtime: Handle,
+    focus: FocusHandle,
+    menu: Entity<MenuState>,
     album_art_opt: Option<tempfile::NamedTempFile>,
     controls: bool,
     controls_time: Instant,
     controls_hovered: bool,
     dropdown_opt: Option<DropdownKind>,
-    fullscreen: bool,
-    key_binds: HashMap<KeyBind, Action>,
     mpris_meta: MprisMeta,
-    mpris_opt: Option<(
-        Box<MprisMeta>,
-        MprisState,
-        mpsc::UnboundedSender<MprisEvent>,
-    )>,
-    nav_model: segmented_button::SingleSelectModel,
+    mpris_state: MprisState,
+    mpris_events: Option<tokio::sync::mpsc::UnboundedSender<MprisEvent>>,
+    items: Vec<Item>,
     projects: Vec<(String, PathBuf)>,
+    sidebar: bool,
     video_opt: Option<Video>,
+    /// The picture on screen.
+    picture: Option<Arc<RenderImage>>,
+    /// Listens to the open video.
+    _listening: Option<Task<()>>,
     position: f64,
     duration: f64,
     dragging: bool,
@@ -396,20 +232,198 @@ pub struct App {
     inhibit: tokio::sync::watch::Sender<bool>,
 }
 
-impl App {
-    fn close(&mut self) -> bool {
-        self.album_art_opt = None;
-        //TODO: drop does not work well
-        let was_open = if let Some(mut video) = self.video_opt.take() {
-            log::info!("pausing video");
-            video.set_paused(true);
-            log::info!("dropping video");
-            drop(video);
-            log::info!("dropped video");
-            true
-        } else {
-            false
+fn language_name(code: &str) -> Option<String> {
+    let code_c = CString::new(code).ok()?;
+    let name_c = unsafe {
+        //TODO: export this in gstreamer_tag
+        let name_ptr = gstreamer_tag::ffi::gst_tag_get_language_name(code_c.as_ptr());
+        if name_ptr.is_null() {
+            return None;
+        }
+        CStr::from_ptr(name_ptr)
+    };
+    let name = name_c.to_str().ok()?;
+    Some(name.to_string())
+}
+
+impl Player {
+    fn new(flags: Flags, runtime: Handle, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let menu = cx.new(|_| MenuState::default());
+        cx.observe(&menu, |_, _, cx| cx.notify()).detach();
+
+        #[cfg(feature = "xdg-portal")]
+        let inhibit = {
+            let (tx, rx) = tokio::sync::watch::channel(false);
+            drop(runtime.spawn(crate::xdg_portals::inhibit(rx)));
+            tx
         };
+
+        // Put the controls away once they are no longer in use.
+        cx.spawn(async move |player, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                let ticked = player.update(cx, |player, cx| {
+                    if player.controls {
+                        player.update_controls(player.dropdown_opt.is_some(), cx);
+                    }
+                });
+                if ticked.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        let mut player = Player {
+            flags,
+            runtime,
+            focus: cx.focus_handle(),
+            menu,
+            album_art_opt: None,
+            controls: true,
+            controls_time: Instant::now(),
+            controls_hovered: false,
+            dropdown_opt: None,
+            mpris_meta: MprisMeta::default(),
+            mpris_state: MprisState::default(),
+            mpris_events: None,
+            items: Vec::new(),
+            projects: Vec::new(),
+            sidebar: false,
+            video_opt: None,
+            picture: None,
+            _listening: None,
+            position: 0.0,
+            duration: 0.0,
+            dragging: false,
+            paused_on_scrub: false,
+            audio_codes: Vec::new(),
+            audio_tags: Vec::new(),
+            current_audio: -1,
+            text_codes: Vec::new(),
+            current_text: None,
+            ab_repeat: None,
+            playback_speed: 1.0,
+            #[cfg(feature = "xdg-portal")]
+            inhibit,
+        };
+        window.focus(&player.focus, cx);
+        player.serve_mpris(window, cx);
+        player.follow_settings(cx);
+
+        // TODO: This is kind of ugly and may be handled better in Arguments
+        let maybe_path = player
+            .flags
+            .url_opt
+            .as_ref()
+            .and_then(|url| url.to_file_path().ok());
+        match (player.flags.urls.take(), maybe_path) {
+            (Some(urls), _) => player.load_multiple(urls, cx),
+            (None, Some(path)) if path.is_dir() => {
+                player.flags.url_opt = None;
+                player.open_project(path);
+            }
+            _ => player.load(window, cx),
+        }
+        player
+    }
+
+    fn serve_mpris(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(feature = "mpris-server")]
+        {
+            let (commands, mut received) = mpsc::unbounded();
+            let (events, event_receiver) = tokio::sync::mpsc::unbounded_channel();
+            self.runtime.spawn(mpris::serve(commands, event_receiver));
+            self.mpris_events = Some(events);
+            cx.spawn_in(window, async move |player, cx| {
+                while let Some(command) = received.next().await {
+                    let done = player
+                        .update_in(cx, |player, window, cx| player.command(command, window, cx));
+                    if done.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+    }
+
+    /// Takes up settings changed by others, such as another window of the player.
+    fn follow_settings(&mut self, cx: &mut Context<Self>) {
+        enum Changed {
+            Config(Config),
+            State(ConfigState),
+        }
+        let (sender, mut changes) = mpsc::unbounded();
+        let watchers: Vec<Box<dyn std::any::Any>> = [
+            cosmic_config::Config::new(APP_ID, CONFIG_VERSION)
+                .ok()
+                .and_then(|config| {
+                    let sender = sender.clone();
+                    let watcher = config.watch(move |config, _| {
+                        let config = Config::get_entry(config).unwrap_or_else(|(_, config)| config);
+                        let _ = sender.unbounded_send(Changed::Config(config));
+                    });
+                    Some(Box::new(watcher.ok()?) as Box<dyn std::any::Any>)
+                }),
+            cosmic_config::Config::new_state(APP_ID, CONFIG_VERSION)
+                .ok()
+                .and_then(|config| {
+                    let watcher = config.watch(move |config, _| {
+                        let state =
+                            ConfigState::get_entry(config).unwrap_or_else(|(_, state)| state);
+                        let _ = sender.unbounded_send(Changed::State(state));
+                    });
+                    Some(Box::new(watcher.ok()?) as Box<dyn std::any::Any>)
+                }),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        cx.spawn(async move |player, cx| {
+            // The files are watched for as long as the watchers live.
+            let _watchers = watchers;
+            while let Some(changed) = changes.next().await {
+                let done = player.update(cx, |player, cx| {
+                    match changed {
+                        Changed::Config(config) => {
+                            if config != player.flags.config {
+                                log::info!("update config");
+                                CosmicTheme::set_mode(config.app_theme.mode(), cx);
+                                player.flags.config = config;
+                            }
+                        }
+                        Changed::State(state) => player.flags.config_state = state,
+                    }
+                    cx.notify();
+                });
+                if done.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn command(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        match command {
+            Command::Next => self.play_next(window, cx),
+            Command::Previous => self.play_prev(window, cx),
+            Command::Pause => self.set_playing(Some(false), cx),
+            Command::Play => self.set_playing(Some(true), cx),
+            Command::PlayPause => self.set_playing(None, cx),
+            Command::Repeat(repeat) => self.set_repeat(repeat, cx),
+            Command::Volume(volume) => self.set_volume(volume, cx),
+        }
+    }
+
+    fn close(&mut self, cx: &mut Context<Self>) {
+        self.album_art_opt = None;
+        self._listening = None;
+        self.video_opt = None;
+        self.show_picture(None, cx);
         self.position = 0.0;
         self.duration = 0.0;
         self.dragging = false;
@@ -419,20 +433,21 @@ impl App {
         self.text_codes.clear();
         self.current_text = None;
         self.update_mpris_meta();
-        self.update_nav_bar_active();
         self.allow_idle();
-        was_open
+        cx.notify();
     }
 
-    fn load(&mut self) -> Task<Message> {
-        if self.close() {
-            // Allow a redraw before trying to load again, to prevent deadlock
-            return Task::perform(async { action::app(Message::Reload) }, |x| x);
+    fn show_picture(&mut self, picture: Option<Arc<RenderImage>>, cx: &mut Context<Self>) {
+        if let Some(old) = std::mem::replace(&mut self.picture, picture) {
+            cx.defer(move |cx| cx.drop_image(old, None));
         }
+    }
 
-        let url = match &self.flags.url_opt {
-            Some(some) => some.clone(),
-            None => return Task::none(),
+    fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close(cx);
+
+        let Some(url) = self.flags.url_opt.clone() else {
+            return;
         };
 
         log::info!("Loading {}", url);
@@ -442,27 +457,37 @@ impl App {
         self.flags.config_state.recent_files.push_front(url.clone());
         self.flags.config_state.recent_files.truncate(10);
         self.save_config_state();
+        self.reveal_current();
 
-        let video = match video::new_video(&url, video::VideoSettings::default()) {
-            Ok(ok) => ok,
-            Err(err) => return err,
+        let (events, mut received) = mpsc::unbounded();
+        let video = match Video::open(&url, false, events) {
+            Ok(video) => video,
+            Err(OpenError::MissingPlugin(message)) => {
+                self.install_plugin(message, window, cx);
+                return;
+            }
+            Err(OpenError::Other(error)) => {
+                log::warn!("failed to open {url}: {error}");
+                return;
+            }
         };
 
         self.duration = video.duration().as_secs_f64();
-        let pipeline = video.pipeline();
+        let pipeline = video.pipeline().clone();
         self.video_opt = Some(video);
 
         let n_video = pipeline.property::<i32>("n-video");
         for i in 0..n_video {
-            let tags: gst::TagList = pipeline.emit_by_name("get-video-tags", &[&i]);
+            let tags: Option<gst::TagList> = pipeline.emit_by_name("get-video-tags", &[&i]);
             log::info!("video stream {i}: {tags:#?}");
         }
 
         let n_audio = pipeline.property::<i32>("n-audio");
         self.audio_codes = Vec::with_capacity(n_audio as usize);
         for i in 0..n_audio {
-            let tags: gst::TagList = pipeline.emit_by_name("get-audio-tags", &[&i]);
+            let tags: Option<gst::TagList> = pipeline.emit_by_name("get-audio-tags", &[&i]);
             log::info!("audio stream {i}: {tags:#?}");
+            let tags = tags.unwrap_or_default();
             self.audio_codes
                 .push(if let Some(title) = tags.get::<gst::tags::Title>() {
                     title.get().to_string()
@@ -483,8 +508,9 @@ impl App {
             name: fl!("off"),
         });
         for i in 0..n_text {
-            let tags: gst::TagList = pipeline.emit_by_name("get-text-tags", &[&i]);
+            let tags: Option<gst::TagList> = pipeline.emit_by_name("get-text-tags", &[&i]);
             log::info!("text stream {i}: {tags:#?}");
+            let tags = tags.unwrap_or_default();
             let name = if let Some(title) = tags.get::<gst::tags::Title>() {
                 title.get().to_string()
             } else if let Some(language_code) = tags.get::<gst::tags::LanguageCode>() {
@@ -496,29 +522,163 @@ impl App {
             self.text_codes.push(TextCode { id: Some(i), name });
         }
         let current_text = pipeline.property::<i32>("current-text");
-        if current_text >= 0 {
-            self.current_text = Some(current_text);
-        } else {
-            self.current_text = None;
-        }
+        self.current_text = (current_text >= 0).then_some(current_text);
+
+        self._listening = Some(cx.spawn_in(window, async move |player, cx| {
+            while let Some(event) = received.next().await {
+                let done = player.update_in(cx, |player, window, cx| {
+                    player.video_event(event, window, cx)
+                });
+                if done.is_err() {
+                    break;
+                }
+            }
+        }));
 
         self.inhibit_idle();
-        self.set_looping_from_repeat_state();
         self.update_flags();
         self.update_mpris_meta();
         if self.playback_speed != 1.0
-            && let Some(video) = &mut self.video_opt {
-                Self::apply_speed(video, self.playback_speed);
-            }
-        self.update_title()
+            && let Some(video) = &mut self.video_opt
+        {
+            video.set_speed(self.playback_speed);
+        }
+        self.update_controls(true, cx);
     }
 
-    fn open_folder<P: AsRef<Path>>(&mut self, path: P, mut position: u16, indent: u16) {
-        let read_dir = match fs::read_dir(&path) {
+    fn video_event(&mut self, event: VideoEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            VideoEvent::Tick => self.tick(cx),
+            VideoEvent::EndOfStream => self.end_of_stream(window, cx),
+            VideoEvent::Error(error) => {
+                log::warn!("playback error: {error}");
+                self.allow_idle();
+            }
+            VideoEvent::MissingPlugin(message) => {
+                if let Some(video) = &self.video_opt {
+                    video.set_paused(true);
+                }
+                self.allow_idle();
+                self.install_plugin(message, window, cx);
+            }
+        }
+    }
+
+    /// Takes the newest frame and follows the position.
+    fn tick(&mut self, cx: &mut Context<Self>) {
+        let Some(video) = &self.video_opt else {
+            return;
+        };
+        let picture = video.take_picture();
+        if !self.dragging {
+            self.position = video.position().as_secs_f64();
+
+            if let Some((a, b)) = self.ab_repeat {
+                let target_a = a.unwrap_or(0.0);
+                let target_b = b.unwrap_or(self.duration);
+                if self.position >= target_b {
+                    video.seek(Duration::from_secs_f64(target_a), true);
+                }
+            }
+        }
+        if let Some(picture) = picture {
+            let image = image::RgbaImage::from_raw(picture.width, picture.height, picture.bgra)
+                .map(|buffer| Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])));
+            self.show_picture(image, cx);
+        }
+        self.update_mpris_state();
+        cx.notify();
+    }
+
+    fn end_of_stream(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((a, _)) = self.ab_repeat {
+            if let Some(video) = &self.video_opt {
+                video.seek(Duration::from_secs_f64(a.unwrap_or(0.0)), true);
+                video.set_paused(false);
+            }
+        } else if self.flags.config_state.player_state.repeat == RepeatState::Track {
+            if let Some(video) = &self.video_opt {
+                video.seek(Duration::ZERO, true);
+                video.set_paused(false);
+            }
+        } else {
+            self.play_next(window, cx);
+        }
+    }
+
+    /// Nothing follows the current file.
+    fn finished(&mut self) {
+        log::info!("end of the playlist");
+        if let Some(video) = &self.video_opt {
+            video.set_paused(true);
+        }
+        self.allow_idle();
+    }
+
+    /// Where the open file is in the sidebar.
+    fn current_item(&self) -> Option<usize> {
+        let path = self.flags.url_opt.as_ref()?.to_file_path().ok()?;
+        self.items.iter().position(
+            |item| matches!(&item.node, ProjectNode::File { path: file, .. } if *file == path),
+        )
+    }
+
+    fn play_item(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ProjectNode::File { path, .. }) = self.items.get(index).map(|item| &item.node)
+        else {
+            return;
+        };
+        match url::Url::from_file_path(path) {
+            Ok(url) => self.load_url(url, window, cx),
+            Err(()) => log::warn!("failed to convert {path:?} to url"),
+        }
+    }
+
+    fn play_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // TODO: ProjectNode::File does not restrict file types to those supported
+        // by GStreamer, so a file which cannot be played stops the playlist.
+        let Some(current) = self.current_item() else {
+            return self.finished();
+        };
+        let mut index = current + 1;
+        while let Some(item) = self.items.get(index) {
+            match &item.node {
+                ProjectNode::File { .. } => return self.play_item(index, window, cx),
+                ProjectNode::Folder { open: false, .. } => self.toggle_folder(index),
+                ProjectNode::Folder { .. } => {}
+            }
+            index += 1;
+        }
+        self.finished();
+    }
+
+    fn play_prev(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(video) = &self.video_opt else {
+            return;
+        };
+        if video.position().as_secs_f64() > 3.0 {
+            video.seek(Duration::ZERO, false);
+            return;
+        }
+        let Some(current) = self.current_item() else {
+            video.seek(Duration::ZERO, false);
+            return;
+        };
+        let previous = self.items[..current]
+            .iter()
+            .rposition(|item| matches!(item.node, ProjectNode::File { .. }));
+        match previous {
+            Some(index) => self.play_item(index, window, cx),
+            None => video.seek(Duration::ZERO, false),
+        }
+    }
+
+    fn read_folder(path: &Path, indent: u16) -> Vec<Item> {
+        let read_dir = match fs::read_dir(path) {
             Ok(ok) => ok,
             Err(err) => {
-                log::error!("failed to read directory {:?}: {}", path.as_ref(), err);
-                return;
+                log::error!("failed to read directory {:?}: {}", path, err);
+                return Vec::new();
             }
         };
 
@@ -527,94 +687,80 @@ impl App {
             let entry = match entry_res {
                 Ok(ok) => ok,
                 Err(err) => {
-                    log::error!(
-                        "failed to read entry in directory {:?}: {}",
-                        path.as_ref(),
-                        err
-                    );
+                    log::error!("failed to read entry in directory {:?}: {}", path, err);
                     continue;
                 }
             };
 
             let entry_path = entry.path();
-            let node = match ProjectNode::new(&entry_path) {
-                Ok(ok) => ok,
+            match ProjectNode::new(&entry_path) {
+                Ok(node) => nodes.push(node),
                 Err(err) => {
                     log::error!(
                         "failed to open directory {:?} entry {:?}: {}",
-                        path.as_ref(),
+                        path,
                         entry_path,
                         err
                     );
-                    continue;
                 }
-            };
-            nodes.push(node);
+            }
         }
 
         nodes.sort();
 
-        for node in nodes {
-            let mut entity = self
-                .nav_model
-                .insert()
-                .position(position)
-                .indent(indent)
-                .text(node.name().to_string());
-            if let Some(icon) = node.icon(16) {
-                entity = entity.icon(icon);
-            }
-            entity.data(node);
+        nodes
+            .into_iter()
+            .map(|node| Item { node, indent })
+            .collect()
+    }
 
-            position += 1;
+    /// Opens or closes the folder on line `index` of the sidebar.
+    fn toggle_folder(&mut self, index: usize) {
+        let Some(item) = self.items.get_mut(index) else {
+            return;
+        };
+        let indent = item.indent;
+        let ProjectNode::Folder { path, open, .. } = &mut item.node else {
+            return;
+        };
+        *open = !*open;
+        if *open {
+            let children = Self::read_folder(path, indent + 1);
+            self.items.splice(index + 1..index + 1, children);
+        } else {
+            let end = self.items[index + 1..]
+                .iter()
+                .position(|item| item.indent <= indent)
+                .map_or(self.items.len(), |end| index + 1 + end);
+            self.items.drain(index + 1..end);
         }
     }
 
-    pub fn open_project<P: AsRef<Path>>(&mut self, path: P) {
+    /// Opens the folders around the current file, so that it can be seen.
+    fn reveal_current(&mut self) {
+        let Some(current) = self
+            .flags
+            .url_opt
+            .as_ref()
+            .and_then(|url| url.to_file_path().ok())
+        else {
+            return;
+        };
+        while let Some(index) = self.items.iter().position(|item| {
+            matches!(&item.node, ProjectNode::Folder { path, open: false, .. }
+                if current.starts_with(path))
+        }) {
+            self.toggle_folder(index);
+        }
+    }
+
+    fn open_project(&mut self, path: impl AsRef<Path>) {
         let path = path.as_ref();
-        let node = match ProjectNode::new(path) {
-            Ok(mut node) => {
-                match &mut node {
-                    ProjectNode::Folder {
-                        name,
-                        path,
-                        open,
-                        root,
-                    } => {
-                        *open = true;
-                        *root = true;
-
-                        for (_project_name, project_path) in self.projects.iter() {
-                            if project_path == path {
-                                // Project already open
-                                return;
-                            }
-                        }
-
-                        // Save the absolute path
-                        self.projects.push((name.to_string(), path.to_path_buf()));
-
-                        // Add to recent projects, ensuring only one entry
-                        self.flags
-                            .config_state
-                            .recent_projects
-                            .retain(|x| x != path);
-                        self.flags
-                            .config_state
-                            .recent_projects
-                            .push_front(path.to_path_buf());
-                        self.flags.config_state.recent_projects.truncate(10);
-                        self.save_config_state();
-
-                        // Open nav bar
-                        self.core.nav_bar_set_toggled(true);
-                    }
-                    _ => {
-                        log::error!("failed to open project {:?}: not a directory", path);
-                        return;
-                    }
-                }
-                node
+        let (name, path) = match ProjectNode::new(path) {
+            Ok(ProjectNode::Folder { name, path, .. }) => (name, path),
+            Ok(_) => {
+                log::error!("failed to open project {:?}: not a directory", path);
+                return;
             }
             Err(err) => {
                 log::error!("failed to open project {:?}: {}", path, err);
@@ -622,41 +768,134 @@ impl App {
             }
         };
 
-        let mut entity = self.nav_model.insert().text(node.name().to_string());
-        if let Some(icon) = node.icon(16) {
-            entity = entity.icon(icon);
+        // Open the sidebar
+        self.sidebar = true;
+        if self.projects.iter().any(|(_, open)| *open == path) {
+            return;
         }
-        entity = entity.data(node);
 
-        let id = entity.id();
+        // Save the absolute path
+        self.projects.push((name.clone(), path.clone()));
 
-        let position = self.nav_model.position(id).unwrap_or(0);
+        // Add to recent projects, ensuring only one entry
+        self.flags
+            .config_state
+            .recent_projects
+            .retain(|x| x != &path);
+        self.flags
+            .config_state
+            .recent_projects
+            .push_front(path.clone());
+        self.flags.config_state.recent_projects.truncate(10);
+        self.save_config_state();
 
-        self.open_folder(path, position + 1, 1);
+        self.items.push(Item {
+            node: ProjectNode::Folder {
+                name,
+                path,
+                open: false,
+                root: true,
+            },
+            indent: 0,
+        });
+        self.toggle_folder(self.items.len() - 1);
+    }
+
+    fn close_project(&mut self, project: usize) {
+        if project >= self.projects.len() {
+            return;
+        }
+        let (_, closed) = self.projects.remove(project);
+        let Some(start) = self.items.iter().position(|item| {
+            matches!(&item.node, ProjectNode::Folder { path, root: true, .. } if *path == closed)
+        }) else {
+            return;
+        };
+        let end = self.items[start + 1..]
+            .iter()
+            .position(|item| item.indent == 0)
+            .map_or(self.items.len(), |end| start + 1 + end);
+        self.items.drain(start..end);
     }
 
     fn add_file_to_project(&mut self, path: impl AsRef<Path>) {
-        let path = path.as_ref();
-        let node = match ProjectNode::new(path) {
-            Ok(node) if matches!(node, ProjectNode::File { .. }) => node,
-            Err(e) => {
-                log::error!("failed to open project {} {}", path.display(), e);
-                return;
-            }
-            _ => {
-                log::error!(
-                    "failed to open project: expected {} to be a file path",
+        match ProjectNode::new(path.as_ref()) {
+            Ok(node @ ProjectNode::File { .. }) => self.items.push(Item { node, indent: 0 }),
+            Ok(_) => log::error!(
+                "failed to open project: expected {} to be a file path",
+                path.as_ref().display()
+            ),
+            Err(e) => log::error!("failed to open project {} {}", path.as_ref().display(), e),
+        }
+    }
+
+    fn load_multiple(&mut self, urls: Vec<url::Url>, cx: &mut Context<Self>) {
+        log::trace!("Loading multiple URLs: {urls:?}");
+        let paths = urls.into_iter().flat_map(|url| url.to_file_path());
+
+        for path in paths {
+            if path.is_file() {
+                log::trace!("Appending file to playlist: {}", path.display());
+                self.add_file_to_project(path);
+            } else if path.is_dir() {
+                log::trace!("Appending directory to playlist: {}", path.display());
+                self.open_project(path);
+            } else {
+                log::warn!(
+                    "Tried to add unsupported path to playlist: {}",
                     path.display()
                 );
-                return;
             }
-        };
-
-        let mut entity = self.nav_model.insert().text(node.name().to_owned());
-        if let Some(icon) = node.icon(16) {
-            entity = entity.icon(icon);
         }
-        entity.data(node);
+
+        self.sidebar = true;
+        cx.notify();
+    }
+
+    fn load_url(&mut self, url: url::Url, window: &mut Window, cx: &mut Context<Self>) {
+        self.flags.url_opt = Some(url);
+        self.ab_repeat = None;
+        self.load(window, cx);
+    }
+
+    /// Asks for a media file or a folder with the desktop's file chooser.
+    fn choose(&mut self, folder: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let title = if folder {
+            fl!("open-media-folder")
+        } else {
+            fl!("open-media")
+        };
+        let chosen = cx.prompt_for_paths(PathPromptOptions {
+            files: !folder,
+            directories: folder,
+            multiple: false,
+            prompt: Some(title.into()),
+        });
+        cx.spawn_in(window, async move |player, cx| {
+            let path = match chosen.await {
+                Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                Ok(Ok(None)) | Err(_) => None,
+                Ok(Err(err)) => {
+                    log::warn!("failed to open a file chooser: {err:#}");
+                    None
+                }
+            };
+            let Some(path) = path else {
+                return;
+            };
+            let _ = player.update_in(cx, |player, window, cx| {
+                if folder {
+                    player.open_project(path);
+                } else {
+                    match url::Url::from_file_path(&path) {
+                        Ok(url) => player.load_url(url, window, cx),
+                        Err(()) => log::warn!("unsupported path {path:?}"),
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn save_config_state(&mut self) {
@@ -667,58 +906,111 @@ impl App {
         }
     }
 
-    fn update_controls(&mut self, in_use: bool) {
+    fn update_controls(&mut self, in_use: bool, cx: &mut Context<Self>) {
+        let shown = self.controls;
         if in_use
             || self.controls_hovered
-            || !self
-                .video_opt
-                .as_ref()
-                .is_some_and(|video| video.has_video())
+            || self.menu.read(cx).is_open()
+            || !self.video_opt.as_ref().is_some_and(Video::has_video)
         {
-            self.core.window.show_headerbar = !self.fullscreen;
             self.controls = true;
             self.controls_time = Instant::now();
         } else if self.controls && self.controls_time.elapsed() > CONTROLS_TIMEOUT {
-            self.core.window.show_headerbar = false;
             self.controls = false;
+        }
+        if shown != self.controls {
+            cx.notify();
         }
         self.update_mpris_state();
     }
 
-    fn update_config(&mut self) -> Task<Message> {
-        set_theme(self.flags.config.app_theme.theme())
-    }
-
     fn update_flags(&mut self) {
-        let Some(video) = &mut self.video_opt else {
+        let Some(video) = &self.video_opt else {
             return;
         };
         let pipeline = video.pipeline();
         let flags_value = pipeline.property_value("flags");
-        match flags_value.transform::<i32>() {
-            Ok(flags_transform) => match flags_transform.get::<i32>() {
-                Ok(mut flags) => {
-                    flags |= GST_PLAY_FLAG_VIDEO | GST_PLAY_FLAG_AUDIO;
-                    if self.current_text.is_some() {
-                        flags |= GST_PLAY_FLAG_TEXT;
-                    } else {
-                        flags &= !GST_PLAY_FLAG_TEXT;
-                    }
-                    match gst::glib::Value::from(flags).transform_with_type(flags_value.type_()) {
-                        Ok(value) => pipeline.set_property("flags", value),
-                        Err(err) => {
-                            log::warn!("failed to transform int to flags: {err}");
-                        }
-                    }
-                }
-                Err(err) => {
-                    log::warn!("failed to get flags as int: {err}");
-                }
-            },
-            Err(err) => {
-                log::warn!("failed to transform flags to int: {err}");
-            }
+        let Some(flags) = flags_value
+            .transform::<i32>()
+            .ok()
+            .and_then(|flags| flags.get::<i32>().ok())
+        else {
+            log::warn!("failed to get flags as int");
+            return;
+        };
+        let mut flags = flags | GST_PLAY_FLAG_VIDEO | GST_PLAY_FLAG_AUDIO;
+        if self.current_text.is_some() {
+            flags |= GST_PLAY_FLAG_TEXT;
+        } else {
+            flags &= !GST_PLAY_FLAG_TEXT;
         }
+        match gst::glib::Value::from(flags).transform_with_type(flags_value.type_()) {
+            Ok(value) => pipeline.set_property_from_value("flags", &value),
+            Err(err) => log::warn!("failed to transform int to flags: {err}"),
+        }
+    }
+
+    /// Asks the desktop to install what is needed to play, then tries again.
+    fn install_plugin(
+        &mut self,
+        element: gst::Message,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let installed = self.runtime.spawn_blocking(move || {
+                            match gst_pbutils::MissingPluginMessage::parse(&element) {
+                                Ok(missing_plugin) => {
+                                    let mut install_ctx = gst_pbutils::InstallPluginsContext::new();
+                                    install_ctx
+                                        .set_desktop_id(&format!("{}.desktop", APP_ID));
+                                    let install_detail = missing_plugin.installer_detail();
+                                    loop {
+                                        // Wait for any prior installations to finish
+                                        while gst_pbutils::missing_plugins::install_plugins_installation_in_progress() {
+                                            thread::sleep(Duration::from_millis(250));
+                                        }
+
+                                        println!("installing plugins: {}", install_detail);
+                                        let status = gst_pbutils::missing_plugins::install_plugins_sync(
+                                            &[&install_detail],
+                                            Some(&install_ctx),
+                                        );
+                                        //TODO: why does the sync function return with install-in-progress?
+                                        log::info!("plugin install status: {}", status);
+
+                                        match status {
+                                            gst_pbutils::InstallPluginsReturn::InstallInProgress => {
+                                                // Try again until completed
+                                                continue;
+                                            },
+                                            gst_pbutils::InstallPluginsReturn::Success => {
+                                                // Update registry and reload video
+                                                log::info!(
+                                                    "gstreamer registry update: {:?}",
+                                                    gst::Registry::update()
+                                                );
+                                                return true;
+                                            },
+                                            _ => {
+                                                log::warn!("failed to install plugins: {status}");
+                                                break;
+                                            }
+                                        }
+                                    }
+
+                                }
+                                Err(err) => {
+                                    log::warn!("failed to parse missing plugin message: {err}");
+                                }
+                            }
+            false
+        });
+        cx.spawn_in(window, async move |player, cx| {
+            if installed.await.unwrap_or(false) {
+                let _ = player.update_in(cx, |player, window, cx| player.load(window, cx));
+            }
+        })
+        .detach();
     }
 
     fn update_mpris_meta(&mut self) {
@@ -804,86 +1096,34 @@ impl App {
                 new.album_art_opt = url::Url::from_file_path(album_art.path()).ok();
             }
         }
-        if let Some((old, _, tx)) = &mut self.mpris_opt
-            && new != **old
+        if let Some(events) = &self.mpris_events
+            && new != self.mpris_meta
         {
-            **old = new.clone();
-            let _ = tx.send(MprisEvent::Meta(Box::new(new.clone())));
+            let _ = events.send(MprisEvent::Meta(Box::new(new.clone())));
         }
         self.mpris_meta = new;
     }
 
     fn update_mpris_state(&mut self) {
-        if let Some((_, old, tx)) = &mut self.mpris_opt {
-            let mut new = MprisState {
-                fullscreen: self.fullscreen,
-                position_micros: (self.position * 1_000_000.0) as i64,
-                paused: true,
-                volume: 0.0,
-                repeat_state: RepeatState::Disabled,
-            };
-            if let Some(video) = &self.video_opt {
-                new.paused = video.paused();
-                new.volume = video.volume();
-                new.repeat_state = self.flags.config_state.player_state.repeat;
-            }
-            if new != *old {
-                *old = new.clone();
-                let _ = tx.send(MprisEvent::State(new));
-            }
-        }
-    }
-
-    fn update_nav_bar_active(&mut self) {
-        let tab_path_opt = match &self.flags.url_opt {
-            Some(url) => url.to_file_path().ok(),
-            None => None,
+        let Some(events) = &self.mpris_events else {
+            return;
         };
-
-        // Locate tree node to activate
-        let mut active_id = segmented_button::Entity::default();
-
-        if let Some(tab_path) = tab_path_opt {
-            // Automatically expand tree to find and select active file
-            loop {
-                let mut expand_opt = None;
-                for id in self.nav_model.iter() {
-                    if let Some(node) = self.nav_model.data(id) {
-                        match node {
-                            ProjectNode::Folder { path, open, .. } => {
-                                if tab_path.starts_with(path) && !*open {
-                                    expand_opt = Some(id);
-                                    break;
-                                }
-                            }
-                            ProjectNode::File { path, .. } => {
-                                if path == &tab_path {
-                                    active_id = id;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-                match expand_opt {
-                    Some(id) => {
-                        //TODO: can this be optimized?
-                        // Task not used becuase opening a folder just returns Task::none
-                        let _ = self.on_nav_select(id);
-                    }
-                    None => {
-                        break;
-                    }
-                }
-            }
+        let mut new = MprisState {
+            fullscreen: self.mpris_state.fullscreen,
+            position_micros: (self.position * 1_000_000.0) as i64,
+            paused: true,
+            volume: 0.0,
+            repeat_state: RepeatState::Disabled,
+        };
+        if let Some(video) = &self.video_opt {
+            new.paused = video.paused();
+            new.volume = video.volume();
+            new.repeat_state = self.flags.config_state.player_state.repeat;
         }
-        self.nav_model.activate(active_id);
-    }
-
-    fn update_title(&mut self) -> Task<Message> {
-        //TODO: filename?
-        let title = "COSMIC Media Player";
-        self.set_window_title(title.to_string(), self.core.main_window_id().unwrap())
+        if new != self.mpris_state {
+            self.mpris_state = new.clone();
+            let _ = events.send(MprisEvent::State(new));
+        }
     }
 
     /// Allow screen to dim or turn off if there is no input from the user.
@@ -900,1341 +1140,890 @@ impl App {
         let _ = self.inhibit.send(true);
     }
 
-    fn set_looping_from_repeat_state(&mut self) {
-        if let Some(video) = &mut self.video_opt {
-            video.set_looping(self.flags.config_state.player_state.repeat == RepeatState::Track);
+    /// Plays or pauses, or with `None`, changes between the two.
+    fn set_playing(&mut self, playing: Option<bool>, cx: &mut Context<Self>) {
+        //TODO: cleanest way to close dropdowns
+        self.dropdown_opt = None;
+        if let Some(video) = &self.video_opt {
+            let pause = playing.map_or_else(|| !video.paused(), |playing| !playing);
+            video.set_paused(pause);
+            self.update_controls(true, cx);
+            if pause {
+                self.allow_idle();
+            } else {
+                self.inhibit_idle();
+            }
         }
+        cx.notify();
     }
 
-    fn apply_speed(video: &mut Video, speed: f64) {
-        if let Err(err) = video.set_speed(speed) {
-            log::warn!("failed to set playback speed {}: {}", speed, err);
+    fn set_repeat(&mut self, repeat: RepeatState, cx: &mut Context<Self>) {
+        self.flags.config_state.player_state.repeat = repeat;
+        self.save_config_state();
+        self.update_controls(true, cx);
+        cx.notify();
+    }
+
+    fn set_volume(&mut self, volume: f64, cx: &mut Context<Self>) {
+        if let Some(video) = &self.video_opt
+            && (0.0..=1.0).contains(&volume)
+        {
+            video.set_volume(volume);
+            video.set_muted(false);
+            self.update_controls(true, cx);
         }
+        cx.notify();
+    }
+
+    /// Follows the position slider while it is dragged.
+    fn scrub(&mut self, position: f64, cx: &mut Context<Self>) {
+        self.dropdown_opt = None;
+        if let Some(video) = &self.video_opt {
+            if !self.dragging {
+                self.paused_on_scrub = video.paused();
+            }
+            self.dragging = true;
+            self.position = position;
+            video.set_paused(true);
+            let target = Duration::try_from_secs_f64(position).unwrap_or_default();
+            video.seek(target, true);
+            self.update_controls(true, cx);
+        }
+        cx.notify();
+    }
+
+    fn scrub_end(&mut self, cx: &mut Context<Self>) {
+        if let Some(video) = &self.video_opt
+            && std::mem::take(&mut self.dragging)
+        {
+            let target = Duration::try_from_secs_f64(self.position).unwrap_or_default();
+            video.seek(target, true);
+            video.set_paused(self.paused_on_scrub);
+            self.update_controls(true, cx);
+        }
+        cx.notify();
+    }
+
+    fn seek_relative(&mut self, seconds: f64, cx: &mut Context<Self>) {
+        if let Some(video) = &self.video_opt {
+            self.position = (video.position().as_secs_f64() + seconds).clamp(0.0, self.duration);
+            let target = Duration::try_from_secs_f64(self.position).unwrap_or_default();
+            video.seek(target, true);
+            self.update_controls(true, cx);
+        }
+        cx.notify();
+    }
+
+    fn next_frame(&mut self, cx: &mut Context<Self>) {
+        if let Some(video) = &self.video_opt
+            && video.has_video()
+        {
+            video.step();
+            let frame = 1.0 / video.framerate().unwrap_or(30.0);
+            self.position = (video.position().as_secs_f64() + frame).clamp(0.0, self.duration);
+            self.update_controls(true, cx);
+        }
+        cx.notify();
+    }
+
+    fn previous_frame(&mut self, cx: &mut Context<Self>) {
+        if let Some(video) = &self.video_opt
+            && video.has_video()
+        {
+            // TODO: Improve Accuracy.
+            video.set_paused(true);
+            let frame = Duration::from_secs_f64(1.0 / video.framerate().unwrap_or(30.0));
+            let target = video
+                .position()
+                .saturating_sub(frame + Duration::from_millis(1));
+            self.position = target.as_secs_f64().clamp(0.0, self.duration);
+            video.seek(target, true);
+            self.update_controls(true, cx);
+        }
+        cx.notify();
+    }
+
+    fn step_ab_repeat(&mut self, cx: &mut Context<Self>) {
+        if let Some(current) = self.video_opt.as_ref().map(|v| v.position().as_secs_f64()) {
+            self.ab_repeat = match self.ab_repeat {
+                None => Some((Some(current), None)),
+                Some((a, None)) => Some((a, Some(current))),
+                Some(_) => None,
+            };
+            self.update_controls(true, cx);
+        }
+        cx.notify();
+    }
+
+    fn set_speed(&mut self, speed: f64, cx: &mut Context<Self>) {
+        self.playback_speed = speed;
+        self.dropdown_opt = None;
+        if let Some(video) = &mut self.video_opt {
+            video.set_speed(speed);
+        }
+        self.update_controls(true, cx);
+        cx.notify();
+    }
+
+    fn set_audio(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Ok(code) = i32::try_from(index)
+            && let Some(video) = &self.video_opt
+        {
+            let pipeline = video.pipeline();
+            pipeline.set_property("current-audio", code);
+            self.current_audio = pipeline.property("current-audio");
+        }
+        cx.notify();
+    }
+
+    fn set_text(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(text_code) = self.text_codes.get(index) {
+            if let Some(id) = text_code.id {
+                if let Some(video) = &self.video_opt {
+                    let pipeline = video.pipeline();
+                    pipeline.set_property("current-text", id);
+                    self.current_text = Some(pipeline.property("current-text"));
+                }
+            } else {
+                self.current_text = None;
+            }
+            self.update_flags();
+        }
+        cx.notify();
+    }
+
+    fn toggle_dropdown(&mut self, kind: DropdownKind, cx: &mut Context<Self>) {
+        if self.dropdown_opt.take() != Some(kind) {
+            self.dropdown_opt = Some(kind);
+        }
+        cx.notify();
+    }
+
+    fn scrolled(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
+        let Some(video) = &self.video_opt else {
+            return;
+        };
+        let (x, y) = match event.delta {
+            ScrollDelta::Pixels(delta) => (f32::from(delta.x), f32::from(delta.y)),
+            ScrollDelta::Lines(delta) | ScrollDelta::Pages(delta) => (delta.x, delta.y),
+        };
+        // Up or right is louder.
+        let step = |amount: f32| {
+            if amount == 0.0 {
+                0.0
+            } else {
+                f64::from(amount.signum()) * 0.0125
+            }
+        };
+        let volume = video.volume() + step(y) - step(x);
+        self.set_volume(volume, cx);
     }
 }
 
-/// Implement [`cosmic::Application`] to integrate with COSMIC.
-impl Application for App {
-    /// Default async executor to use with the app.
-    type Executor = executor::Default;
+fn format_time(seconds: f64) -> String {
+    let time = seconds.max(0.0).floor() as i64;
+    let seconds = time % 60;
+    let minutes = (time / 60) % 60;
+    let hours = (time / 60) / 60;
+    format!("{:02}:{:02}:{:02}", hours, minutes, seconds)
+}
 
-    /// Argument received [`cosmic::Application::new`].
-    type Flags = Flags;
-
-    /// Message type specific to our [`App`].
-    type Message = Message;
-
-    /// The unique application ID to supply to the window manager.
-    const APP_ID: &'static str = "com.system76.CosmicPlayer";
-
-    fn core(&self) -> &Core {
-        &self.core
-    }
-
-    fn core_mut(&mut self) -> &mut Core {
-        &mut self.core
-    }
-
-    /// Creates the application, and optionally emits command on initialize.
-    fn init(mut core: Core, flags: Self::Flags) -> (Self, Task<Self::Message>) {
-        core.window.border_padding = Some(0);
-
-        #[cfg(feature = "xdg-portal")]
-        let inhibit = {
-            let (tx, rx) = tokio::sync::watch::channel(false);
-            std::mem::drop(tokio::spawn(crate::xdg_portals::inhibit(rx)));
-            tx
-        };
-
-        let mut app = App {
-            core,
-            flags,
-            album_art_opt: None,
-            controls: true,
-            controls_time: Instant::now(),
-            controls_hovered: false,
-            dropdown_opt: None,
-            fullscreen: false,
-            key_binds: key_binds(),
-            mpris_meta: MprisMeta::default(),
-            mpris_opt: None,
-            nav_model: nav_bar::Model::builder().build(),
-            projects: Vec::new(),
-            video_opt: None,
-            position: 0.0,
-            duration: 0.0,
-            dragging: false,
-            paused_on_scrub: false,
-            audio_codes: Vec::new(),
-            audio_tags: Vec::new(),
-            current_audio: -1,
-            text_codes: Vec::new(),
-            current_text: None,
-            ab_repeat: None,
-            playback_speed: 1.0,
-            #[cfg(feature = "xdg-portal")]
-            inhibit,
-        };
-
-        // Do not show nav bar by default. Will be opened by open_project if needed
-        app.core.nav_bar_set_toggled(false);
-        //TODO: handle command line arguments that are folders?
-
-        // Add button to open a project
-        //TODO: remove and show this based on open projects?
-        app.nav_model
-            .insert()
-            .icon(widget::icon::from_name("folder-open-symbolic").size(16))
-            .text(fl!("open-folder"));
-
-        // TODO: This is kind of ugly and may be handled better in Arguments
-        let maybe_path = app
-            .flags
-            .url_opt
-            .as_ref()
-            .and_then(|url| url.to_file_path().ok());
-        let command = match (app.flags.urls.take(), maybe_path) {
-            (Some(urls), _) => {
-                cosmic::task::message(cosmic::action::app(Message::MultipleLoad(urls)))
-            }
-            (None, Some(path)) if path.is_dir() => {
-                cosmic::task::message(cosmic::action::app(Message::FolderLoad(path)))
-            }
-            _ => app.load(),
-        };
-        (app, command)
-    }
-
-    fn nav_model(&self) -> Option<&nav_bar::Model> {
-        Some(&self.nav_model)
-    }
-
-    fn on_escape(&mut self) -> Task<Self::Message> {
-        if self.fullscreen {
-            self.update(Message::Fullscreen)
-        } else {
-            Task::none()
-        }
-    }
-
-    fn on_nav_select(&mut self, id: nav_bar::Id) -> Task<Message> {
-        // Toggle open state and get clone of node data
-        let node_opt = match self.nav_model.data_mut::<ProjectNode>(id) {
-            Some(node) => {
-                node.flip_open();
-                Some(node.clone())
-            }
-            None => None,
-        };
-
-        match node_opt {
-            Some(node) => {
-                // Update icon
-                if let Some(icon) = node.icon(16) {
-                    self.nav_model.icon_set(id, icon);
-                } else {
-                    self.nav_model.icon_remove(id);
-                }
-
-                match node {
-                    ProjectNode::Folder { path, open, .. } => {
-                        let position = self.nav_model.position(id).unwrap_or(0);
-                        let indent = self.nav_model.indent(id).unwrap_or(0);
-                        if open {
-                            // Open folder
-                            self.open_folder(path, position + 1, indent + 1);
-                        } else {
-                            // Close folder
-                            while let Some(child_id) = self.nav_model.entity_at(position + 1) {
-                                if self.nav_model.indent(child_id).unwrap_or(0) > indent {
-                                    self.nav_model.remove(child_id);
-                                } else {
-                                    break;
-                                }
-                            }
-                        }
-
-                        // Prevent nav bar from closing when selecting a
-                        // folder in condensed mode.
-                        self.core_mut().nav_bar_set_toggled(true);
-
-                        Task::none()
-                    }
-                    ProjectNode::File { path, .. } => match url::Url::from_file_path(&path) {
-                        Ok(url) => self.update(Message::FileLoad(url)),
-                        Err(()) => {
-                            log::warn!("failed to convert {:?} to url", path);
-                            Task::none()
-                        }
-                    },
-                }
-            }
-            None => {
-                // Open folder
-                self.update(Message::FolderOpen)
-            }
-        }
-    }
-
-    /// Handle application events here.
-    fn update(&mut self, message: Self::Message) -> Task<Self::Message> {
-        match message {
-            Message::Config(config) => {
-                if config != self.flags.config {
-                    log::info!("update config");
-                    self.flags.config = config;
-                    return self.update_config();
-                }
-            }
-            Message::ConfigState(config_state) => {
-                if config_state != self.flags.config_state {
-                    log::info!("update config state");
-                    self.flags.config_state = config_state;
-                }
-            }
-            Message::DropdownToggle(menu_kind) => {
-                if self.dropdown_opt.take() != Some(menu_kind) {
-                    self.dropdown_opt = Some(menu_kind);
-                }
-            }
-            Message::DurationChanged(duration) => {
-                self.duration = duration.as_secs_f64();
-                self.update_mpris_meta();
-            }
-            Message::FileClose => {
-                self.close();
-            }
-            Message::FileLoad(url) => {
-                self.flags.url_opt = Some(url);
-                self.ab_repeat = None;
-                return self.load();
-            }
-            Message::FileOpen => {
-                //TODO: embed cosmic-files dialog (after libcosmic rebase works)
-                #[cfg(feature = "xdg-portal")]
-                return Task::perform(
-                    async move {
-                        let dialog = cosmic::dialog::file_chooser::open::Dialog::new()
-                            .title(fl!("open-media"));
-                        match dialog.open_file().await {
-                            Ok(response) => {
-                                action::app(Message::FileLoad(response.url().to_owned()))
-                            }
-                            Err(err) => {
-                                log::warn!("failed to open file: {}", err);
-                                action::none()
-                            }
-                        }
-                    },
-                    |x| x,
-                );
-            }
-            Message::FileClearRecents => {
-                self.flags.config_state.recent_files.clear();
-                self.save_config_state();
-            }
-            Message::FileOpenRecent(index) => {
-                if let Some(url) = self.flags.config_state.recent_files.get(index) {
-                    return self.update(Message::FileLoad(url.clone()));
-                }
-            }
-            Message::FolderClose(project_i) => {
-                if project_i < self.projects.len() {
-                    let (_project_name, project_path) = self.projects.remove(project_i);
-                    let mut position = 0;
-                    let mut closing = false;
-                    while let Some(id) = self.nav_model.entity_at(position) {
-                        match self.nav_model.data::<ProjectNode>(id) {
-                            Some(node) => {
-                                if let ProjectNode::Folder { path, root, .. } = node {
-                                    if path == &project_path {
-                                        // Found the project root node, closing
-                                        closing = true;
-                                    } else if *root && closing {
-                                        // Found another project root node after closing, breaking
-                                        break;
-                                    }
-                                }
-                            }
-                            None => {
-                                if closing {
-                                    break;
-                                }
-                            }
-                        }
-                        if closing {
-                            self.nav_model.remove(id);
-                        } else {
-                            position += 1;
-                        }
-                    }
-                }
-            }
-            Message::FolderLoad(path) => {
-                self.open_project(path);
-            }
-            Message::FolderOpen => {
-                //TODO: embed cosmic-files dialog (after libcosmic rebase works)
-                #[cfg(feature = "xdg-portal")]
-                return Task::perform(
-                    async move {
-                        let dialog = cosmic::dialog::file_chooser::open::Dialog::new()
-                            .title(fl!("open-media-folder"));
-                        match dialog.open_folder().await {
-                            Ok(response) => {
-                                let url = response.url();
-                                match url.to_file_path() {
-                                    Ok(path) => action::app(Message::FolderLoad(path)),
-                                    Err(()) => {
-                                        log::warn!("unsupported folder URL {:?}", url);
-                                        action::none()
-                                    }
-                                }
-                            }
-                            Err(err) => {
-                                log::warn!("failed to open folder: {}", err);
-                                action::none()
-                            }
-                        }
-                    },
-                    |x| x,
-                );
-            }
-            Message::FolderOpenRecent(index) => {
-                if let Some(path) = self.flags.config_state.recent_projects.get(index) {
-                    return self.update(Message::FolderLoad(path.clone()));
-                }
-            }
-            Message::FolderClearRecents => {
-                self.flags.config_state.recent_projects.clear();
-                self.save_config_state();
-            }
-            Message::MultipleLoad(urls) => {
-                log::trace!("Loading multiple URLs: {urls:?}");
-                let paths: Vec<_> = urls
-                    .into_iter()
-                    .flat_map(|url| url.to_file_path())
-                    .collect();
-
-                for path in paths {
-                    if path.is_file() {
-                        log::trace!("Appending file to playlist: {}", path.display());
-                        self.add_file_to_project(path);
-                    } else if path.is_dir() {
-                        log::trace!("Appending directory to playlist: {}", path.display());
-                        self.open_project(path);
-                    } else {
-                        log::warn!(
-                            "Tried to add unsupported path to playlist: {}",
-                            path.display()
-                        );
-                    }
-                }
-
-                self.core.nav_bar_set_toggled(true);
-            }
-            Message::Fullscreen => {
-                //TODO: cleanest way to close dropdowns
-                self.dropdown_opt = None;
-
-                if let Some(window_id) = self.core.main_window_id() {
-                    self.fullscreen = !self.fullscreen;
-                    self.core.window.show_headerbar = !self.fullscreen;
-                    return set_mode(
-                        window_id,
-                        if self.fullscreen {
-                            window::Mode::Fullscreen
-                        } else {
-                            window::Mode::Windowed
-                        },
-                    );
-                }
-            }
-            Message::Key(modifiers, physical, key) => {
-                for (key_bind, action) in self.key_binds.iter() {
-                    if key_bind.matches(modifiers, &key, Some(&physical)) {
-                        return self.update(action.message());
-                    }
-                }
-            }
-            Message::AudioCode(code) => {
-                if let Ok(code) = i32::try_from(code)
-                    && let Some(video) = &self.video_opt
-                {
-                    let pipeline = video.pipeline();
-                    pipeline.set_property("current-audio", code);
-                    self.current_audio = pipeline.property("current-audio");
-                }
-            }
-            Message::AudioToggle => {
-                if let Some(video) = &mut self.video_opt {
-                    video.set_muted(!video.muted());
-                    self.update_controls(true);
-                }
-            }
-            Message::AudioVolume(volume) => {
-                if let Some(video) = &mut self.video_opt
-                    && (0.0..=1.0).contains(&volume)
-                {
-                    video.set_volume(volume);
-                    video.set_muted(false);
-                    self.update_controls(true);
-                }
-            }
-            Message::TextCode(index) => {
-                if let Some(text_code) = self.text_codes.get(index) {
-                    if let Some(id) = text_code.id {
-                        if let Some(video) = &self.video_opt {
-                            let pipeline = video.pipeline();
-                            pipeline.set_property("current-text", id);
-                            self.current_text = Some(pipeline.property("current-text"));
-                        }
-                    } else {
-                        self.current_text = None;
-                    }
-                    self.update_flags();
-                }
-            }
-            Message::Pause | Message::Play | Message::PlayPause => {
-                //TODO: cleanest way to close dropdowns
-                self.dropdown_opt = None;
-
-                if let Some(video) = &mut self.video_opt {
-                    let pause = match message {
-                        Message::Play => false,
-                        Message::Pause => true,
-                        _ => !video.paused(),
-                    };
-                    video.set_paused(pause);
-                    self.update_controls(true);
-                    if pause {
-                        self.allow_idle();
-                    } else {
-                        self.inhibit_idle();
-                    }
-                }
-            }
-            Message::RepeatToggled(state) => {
-                self.flags.config_state.player_state.repeat = state;
-                self.set_looping_from_repeat_state();
-                self.update_controls(true);
-                self.save_config_state();
-            }
-            Message::Scrolled(delta) => {
-                let nav_bar_toggled = self.core.nav_bar_active();
-                if let Some(video) = &mut self.video_opt {
-                    let mut volume = video.volume();
-                    match delta {
-                        ScrollDelta::Pixels { x, y } => {
-                            if y < 0.0 {
-                                // scrolling down, lower volume
-                                volume -= 0.0125;
-                            } else if y > 0.0 {
-                                // scrolling up, increase volume
-                                volume += 0.0125;
-                            }
-
-                            if x > 0.0 {
-                                // scrolling left, lower volume
-                                volume -= 0.0125;
-                            } else if x < 0.0 {
-                                // scrolling right, increase volume
-                                volume += 0.0125;
-                            }
-                        }
-                        ScrollDelta::Lines { x, y } => {
-                            if y < 0.0 {
-                                // scrolling down, lower volume
-                                volume -= 0.0125;
-                            } else if y > 0.0 {
-                                // scrolling up, increase volume
-                                volume += 0.0125;
-                            }
-
-                            if x > 0.0 {
-                                // scrolling left, lower volume
-                                volume -= 0.0125;
-                            } else if x < 0.0 {
-                                // scrolling right, increase volume
-                                volume += 0.0125;
-                            }
-                        }
-                    }
-
-                    if (0.0..=1.0).contains(&volume) && !nav_bar_toggled {
-                        video.set_volume(volume);
-                        video.set_muted(false);
-                        self.update_controls(true);
-                    }
-                }
-            }
-            Message::Seek(secs) => {
-                //TODO: cleanest way to close dropdowns
-                self.dropdown_opt = None;
-
-                if let Some(video) = &mut self.video_opt {
-                    if !self.dragging {
-                        self.paused_on_scrub = video.paused();
-                    }
-                    self.dragging = true;
-                    self.position = secs;
-                    video.set_paused(true);
-                    let duration = Duration::try_from_secs_f64(self.position).unwrap_or_default();
-                    seek(video, duration, true);
-                    self.update_controls(true);
-                }
-            }
-            Message::SeekRelative(secs) => {
-                if let Some(video) = &mut self.video_opt {
-                    self.position =
-                        (video.position().as_secs_f64() + secs).clamp(0.0, self.duration);
-                    let target = Duration::try_from_secs_f64(self.position).unwrap_or_default();
-                    seek(video, target, true);
-                }
-            }
-            Message::SeekRelease => {
-                //TODO: cleanest way to close dropdowns
-                self.dropdown_opt = None;
-
-                if let Some(video) = &mut self.video_opt {
-                    self.dragging = false;
-                    let duration = Duration::try_from_secs_f64(self.position).unwrap_or_default();
-                    seek(video, duration, true);
-                    video.set_paused(self.paused_on_scrub);
-                    self.update_controls(true);
-                }
-            }
-
-            Message::PlayPrev => {
-                if self.flags.config_state.player_state.repeat == RepeatState::Track {
-                    return Task::none();
-                }
-
-                //first we get info about current media id & position in nav_bar
-                let curr_id = self.nav_model.active();
-                let curr_position = match self.nav_model.position(curr_id) {
-                    Some(pos) => pos,
-                    None => {
-                        log::warn!("Failed to get position of current media: {:?}", curr_id);
-                        return self.update(Message::EndOfStream);
-                    }
-                };
-
-                if let Some(video) = &mut self.video_opt {
-                    self.position = video.position().as_secs_f64();
-
-                    if self.position > 3.0 {
-                        seek(video, 0, false);
-                    } else {
-                        if self.nav_model.activate_position(curr_position - 1) {
-                            let curr_id = self.nav_model.active();
-                            match self.nav_model.data::<ProjectNode>(curr_id) {
-                                //The prev one is a media file, we play it.
-                                Some(ProjectNode::File { .. }) => {
-                                    return self.on_nav_select(curr_id);
-                                }
-
-                                //The prev one is a folder. We expand it and recall PlayPrev.
-                                Some(ProjectNode::Folder { .. }) => {
-                                    let _ = self.on_nav_select(curr_id);
-                                    return self.update(Message::PlayPrev);
-                                }
-
-                                //Unknown type. We do nothing.
-                                _ => log::warn!(
-                                    "unknown type: {:?}",
-                                    self.nav_model.data::<ProjectNode>(curr_id)
-                                ),
-                            }
-                        } else {
-                            // first file
-                            seek(video, 0, false);
-                        }
-                    }
-                }
-            }
-
-            Message::PlayNext => {
-                // TODO: known limitations:
-                // 1) if the user collapses the folder entry while a song is playing,
-                //    the player will stop at the end of the stream because the current ID may become `Entity(null)`.
-                //
-                // 2) ProjectNode::File does not restrict file types to those supported by GStreamer.
-                //    Therefore, if a non-playable file (e.g., a .jpg) is encountered in a folder, it will trigger a
-                //    "failed to open file" error and halt the stream.
-                //
-                // 3) if we play the last song of a folder and the next one is already expanded by
-                //    user (or because it was played before), the player will collapse it and jump
-                //    to the next file/folder after it.
-
-                if self.flags.config_state.player_state.repeat == RepeatState::Track {
-                    // we hook Message::PlayNext to the EOS signal. iced_video_player always emits EOS regardless of
-                    // looping state, so do nothing if repeat is set.
-                    return Task::none();
-                }
-
-                //first we get info about current media id & position in nav_bar
-                let curr_id = self.nav_model.active();
-                let curr_position = match self.nav_model.position(curr_id) {
-                    Some(pos) => pos,
-                    None => {
-                        log::warn!("Failed to get position of current media: {:?}", curr_id);
-                        return self.update(Message::EndOfStream);
-                    }
-                };
-
-                //Then we activate the next one in the nav bar and ask to load it
-                if self.nav_model.activate_position(curr_position + 1) {
-                    let curr_id = self.nav_model.active();
-                    match self.nav_model.data::<ProjectNode>(curr_id) {
-                        //The next one is a media file, we play it.
-                        Some(ProjectNode::File { .. }) => return self.on_nav_select(curr_id),
-
-                        //The next one is a folder. We expand it and recall PlayNext.
-                        Some(ProjectNode::Folder { .. }) => {
-                            let _ = self.on_nav_select(curr_id);
-                            return self.update(Message::PlayNext);
-                        }
-
-                        //Unknown type. We do nothing.
-                        _ => log::warn!(
-                            "unknown type: {:?}",
-                            self.nav_model.data::<ProjectNode>(curr_id)
-                        ),
-                    }
-                } else {
-                    return self.update(Message::EndOfStream);
-                }
-            }
-
-            Message::NextFrame => {
-                if let Some(video) = &mut self.video_opt
-                    && video.has_video()
-                {
-                    video.set_paused(true);
-                    video.pipeline().send_event(gst::event::Step::new(
-                        gst::format::Buffers::from_u64(1),
-                        1.0,
-                        true,
-                        false,
-                    ));
-
-                    let fps = get_framerate(video).unwrap_or(30.0);
-                    let frame_duration = Duration::from_secs_f64(1.0 / fps);
-
-                    self.position = (video.position().as_secs_f64() + frame_duration.as_secs_f64())
-                        .clamp(0.0, self.duration);
-                    self.update_controls(true);
-                }
-            }
-            Message::PreviousFrame => {
-                if let Some(video) = &mut self.video_opt
-                    && video.has_video()
-                {
-                    // TODO: Improve Accuracy.
-                    video.set_paused(true);
-
-                    let current = video.position();
-                    let fps = get_framerate(video).unwrap_or(30.0);
-                    let frame_duration = Duration::from_secs_f64(1.0 / fps);
-                    let target = current.saturating_sub(frame_duration + Duration::from_millis(1));
-
-                    self.position = target.as_secs_f64().clamp(0.0, self.duration);
-                    seek(video, target, true);
-                    self.update_controls(true);
-                }
-            }
-            Message::PlaybackSpeed(speed) => {
-                self.playback_speed = speed;
-                self.dropdown_opt = None;
-                if let Some(video) = &mut self.video_opt {
-                    Self::apply_speed(video, speed);
-                }
-                self.update_controls(true);
-            }
-            Message::VideoAreaClick => {
-                if self.dropdown_opt.is_some() {
-                    self.dropdown_opt = None;
-                } else {
-                    return self.update(Message::PlayPause);
-                }
-            }
-            Message::AbRepeat => {
-                let current_opt = self.video_opt.as_ref().map(|v| v.position().as_secs_f64());
-                if let Some(current) = current_opt {
-                    match self.ab_repeat {
-                        None => {
-                            self.ab_repeat = Some((Some(current), None));
-                        }
-                        Some((a, None)) => {
-                            self.ab_repeat = Some((a, Some(current)));
-                        }
-                        Some(_) => {
-                            self.ab_repeat = None;
-                        }
-                    }
-                    self.update_controls(true);
-                }
-            }
-
-            Message::PlaybackError => self.allow_idle(),
-
-            Message::EndOfStream => {
-                if let Some((a, _)) = self.ab_repeat {
-                    let target = a.unwrap_or(0.0);
-                    if let Some(video) = &mut self.video_opt {
-                        seek(video, Duration::from_secs_f64(target), true);
-                    }
-                } else {
-                    println!(
-                        "end of stream, repeat={:?}",
-                        self.flags.config_state.player_state.repeat
-                    );
-                    self.allow_idle();
-                }
-            }
-
-            Message::MissingPlugin(element) => {
-                if let Some(video) = &mut self.video_opt {
-                    video.set_paused(true);
-                }
-                self.allow_idle();
-                return Task::perform(
-                    async move {
-                        tokio::task::spawn_blocking(move || {
-                            match gst_pbutils::MissingPluginMessage::parse(&element) {
-                                Ok(missing_plugin) => {
-                                    let mut install_ctx = gst_pbutils::InstallPluginsContext::new();
-                                    install_ctx
-                                        .set_desktop_id(&format!("{}.desktop", Self::APP_ID));
-                                    let install_detail = missing_plugin.installer_detail();
-                                    loop {
-                                        // Wait for any prior installations to finish
-                                        while gst_pbutils::missing_plugins::install_plugins_installation_in_progress() {
-                                            thread::sleep(Duration::from_millis(250));
-                                        }
-
-                                        println!("installing plugins: {}", install_detail);
-                                        let status = gst_pbutils::missing_plugins::install_plugins_sync(
-                                            &[&install_detail],
-                                            Some(&install_ctx),
-                                        );
-                                        //TODO: why does the sync function return with install-in-progress?
-                                        log::info!("plugin install status: {}", status);
-
-                                        match status {
-                                            gst_pbutils::InstallPluginsReturn::InstallInProgress => {
-                                                // Try again until completed
-                                                continue;
-                                            },
-                                            gst_pbutils::InstallPluginsReturn::Success => {
-                                                // Update registry and reload video
-                                                log::info!(
-                                                    "gstreamer registry update: {:?}",
-                                                    gst::Registry::update()
-                                                );
-                                                return action::app(Message::Reload);
-                                            },
-                                            _ => {
-                                                log::warn!("failed to install plugins: {status}");
-                                                break;
-                                            }
-                                        }
-                                    }
-
-                                }
-                                Err(err) => {
-                                    log::warn!("failed to parse missing plugin message: {err}");
-                                }
-                            }
-                            action::none()
-                        })
-                        .await
-                        .unwrap()
-                    },
-                    |x| x,
-                );
-            }
-            Message::MprisChannel(meta, state, tx) => {
-                self.mpris_opt = Some((meta, state, tx));
-                self.update_mpris_meta();
-                self.update_mpris_state();
-            }
-            Message::NewFrame => {
-                if let Some(video) = &mut self.video_opt
-                    && !self.dragging
-                {
-                    self.position = video.position().as_secs_f64();
-
-                    if let Some((a, b)) = self.ab_repeat {
-                        let target_a = a.unwrap_or(0.0);
-                        let target_b = b.unwrap_or(self.duration);
-                        if self.position >= target_b {
-                            let _ = video.seek(Duration::from_secs_f64(target_a), true);
-                        }
-                    }
-
-                    self.update_controls(self.dropdown_opt.is_some());
-                }
-            }
-            Message::Reload => {
-                return self.load();
-            }
-            Message::ShowControls => {
-                self.update_controls(true);
-            }
-            Message::ControlsHoverEnter => {
-                if !self.controls_hovered {
-                    self.controls_hovered = true;
-                    self.update_controls(true);
-                }
-            }
-            Message::ControlsHoverExit => {
-                if self.controls_hovered {
-                    self.controls_hovered = false;
-                    self.update_controls(false);
-                }
-            }
-            Message::SystemThemeModeChange(_theme_mode) => {
-                return self.update_config();
-            }
-            Message::WindowClose => {
-                self.album_art_opt = None;
-                process::exit(0);
-            }
-        }
-        Task::none()
-    }
-
-    fn header_start(&self) -> Vec<Element<'_, Self::Message>> {
-        vec![menu::menu_bar(
-            &self.flags.config,
+impl Player {
+    fn header(&self, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
+        let has_video = self.video_opt.as_ref().is_some_and(Video::has_video);
+        let menus = menu::menus(
             &self.flags.config_state,
-            &self.key_binds,
             &self.projects,
             &self.ab_repeat,
-            self.video_opt.as_ref().is_some_and(|v| v.has_video()),
-        )]
+            has_video,
+        );
+        let sidebar = icon_button("sidebar", "navbar-open-symbolic", "≡", cx).on_click(
+            cx.listener(|player, _, _, cx| {
+                player.sidebar = !player.sidebar;
+                cx.notify();
+            }),
+        );
+        let start = div()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .child(sidebar)
+            .child(menu_bar(&self.menu, menus, window, cx));
+        header_bar(fl!("xdg-name"), start, div(), window, cx)
     }
 
-    /// Creates a view after each update.
-    fn view(&self) -> Element<'_, Self::Message> {
-        let theme = theme::active();
-        let cosmic_theme::Spacing {
-            space_xxs,
-            space_xs,
-            space_s,
-            space_m,
-            ..
-        } = theme.cosmic().spacing;
-
-        let format_time = |time_float: f64| -> String {
-            let time = time_float.floor() as i64;
-            let seconds = time % 60;
-            let minutes = (time / 60) % 60;
-            let hours = (time / 60) / 60;
-            format!("{:02}:{:02}:{:02}", hours, minutes, seconds)
+    fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = CosmicTheme::get(cx);
+        let component = &theme.background(false).component;
+        let (base, hover) = (rgba(component.base), rgba(component.hover));
+        let selected = rgba(component.selected);
+        let accent = rgba(theme.accent_text_color());
+        let on = rgba(component.on);
+        let corner = radius(theme.radius_s());
+        let current = self.current_item();
+        let row = |id: usize, indent: u16| {
+            div()
+                .id(("item", id))
+                .tab_index(0)
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(8.0))
+                .h(px(32.0))
+                .pr(px(8.0))
+                .pl(px(8.0 + f32::from(indent) * 16.0))
+                .rounded(corner)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
         };
-
-        let Some(video) = &self.video_opt else {
-            // TODO: use space variables
-            let column = widget::column::with_capacity(4)
-                .align_x(Alignment::Center)
-                .spacing(24)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .push(widget::space::vertical())
-                .push(
-                    widget::column::with_capacity(2)
-                        .align_x(Alignment::Center)
-                        .spacing(8)
-                        .push(widget::icon::from_name("folder-symbolic").size(64))
-                        .push(widget::text::body(fl!("no-video-or-audio-file-open"))),
-                )
-                .push(widget::button::suggested(fl!("open-file")).on_press(Message::FileOpen))
-                .push(widget::space::vertical());
-
-            return column.into();
-        };
-
-        let muted = video.muted();
-        let volume = video.volume();
-
-        let mut video_player: Element<_> = VideoPlayer::new(video)
-            .mouse_hidden(!self.controls)
-            .on_duration_changed(Message::DurationChanged)
-            .on_end_of_stream(Message::PlayNext)
-            .on_error(|_| Message::PlaybackError)
-            .on_missing_plugin(Message::MissingPlugin)
-            .on_new_frame(Message::NewFrame)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .id(cosmic::widget::Id::new("video-player".to_string()))
-            .into();
-
-        let mut background_color = Color::BLACK;
-        let mut text_color_opt = None;
-        if !video.has_video() {
-            let bg = theme.cosmic().background(theme.transparent);
-            background_color = Color::TRANSPARENT;
-            text_color_opt = Some(Color::from(bg.on));
-
-            let mut col = widget::column::with_capacity(10);
-            col = col.push(widget::space::vertical());
-            if let Some(album_art) = &self.album_art_opt {
-                col = col.push(
-                    widget::image(widget::image::Handle::from_path(album_art.path()))
-                        .content_fit(ContentFit::ScaleDown)
-                        .width(Length::Fill),
-                );
-            } else {
-                col = col.push(widget::icon::from_name("audio-x-generic-symbolic").size(256));
-            }
-            col = col.push(widget::space::vertical().height(space_s));
-            if self.mpris_meta.title.is_empty() {
-                col = col.push(widget::text::title4(fl!("untitled")));
-            } else {
-                col = col.push(widget::text::title4(&self.mpris_meta.title));
-            }
-            if self.mpris_meta.artists.is_empty() {
-                col = col.push(widget::text::body(fl!("unknown-author")));
-            } else {
-                for artist in self.mpris_meta.artists.iter() {
-                    col = col.push(widget::text::body(artist));
+        // The first line opens another folder.
+        let open = row(0, 0)
+            .child(cosmic_gpui::symbol("folder-open-symbolic", "+", on))
+            .child(fl!("open-folder"))
+            .on_click(cx.listener(|player, _, window, cx| player.choose(true, window, cx)));
+        let items = self.items.iter().enumerate().map(|(index, item)| {
+            let mark = match &item.node {
+                ProjectNode::Folder { open: true, .. } => {
+                    cosmic_gpui::symbol("go-down-symbolic", "⌄", on)
                 }
-            }
-            col = col.push(widget::space::vertical().height(space_s));
-            if !self.mpris_meta.album.is_empty() {
-                col = col.push(widget::text::body(fl!(
-                    "album",
-                    album = self.mpris_meta.album.as_str()
-                )));
-            }
-            if let Some(year) = &self.mpris_meta.album_year_opt {
-                col = col.push(widget::text::body(format!("{}", year)));
-            }
-            col = col.push(widget::space::vertical());
+                ProjectNode::Folder { .. } => cosmic_gpui::symbol("go-next-symbolic", "›", on),
+                ProjectNode::File { .. } => div().w(px(16.0)).flex_none().into_any_element(),
+            };
+            row(index + 1, item.indent)
+                .when(current == Some(index), |row| {
+                    row.bg(selected).text_color(accent)
+                })
+                .child(mark)
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .child(item.node.name().to_string()),
+                )
+                .on_click(cx.listener(move |player, _, window, cx| {
+                    match player.items.get(index).map(|item| &item.node) {
+                        Some(ProjectNode::Folder { .. }) => player.toggle_folder(index),
+                        _ => player.play_item(index, window, cx),
+                    }
+                    cx.notify();
+                }))
+        });
+        div()
+            .id("sidebar")
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(px(240.0))
+            .m(px(8.0))
+            .p(px(4.0))
+            .rounded(radius(theme.radius_m()))
+            .bg(base)
+            .text_color(on)
+            .overflow_y_scroll()
+            .child(open)
+            .children(items)
+    }
 
-            // Space to keep from going under control overlay
-            let mut control_height = space_xxs + 32 + space_xxs;
-            if self.core.is_condensed() {
-                control_height += space_xxs + 32;
-            }
+    /// Nothing is open.
+    fn empty(&self, cx: &mut Context<Self>) -> Div {
+        let color = rgba(CosmicTheme::get(cx).background(false).on);
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(24.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(8.0))
+                    .children(
+                        cosmic_gpui::lookup_icon("folder-symbolic")
+                            .map(|path| cosmic_gpui::icon(path, px(64.0), color)),
+                    )
+                    .child(fl!("no-video-or-audio-file-open")),
+            )
+            .child(
+                Button::new("open-file", fl!("open-file"))
+                    .kind(ButtonKind::Suggested)
+                    .on_click(
+                        cx.listener(|player, _, window, cx| player.choose(false, window, cx)),
+                    ),
+            )
+    }
 
-            // This is a hack to have the video player running but not visible (since the controls will cover it as an overlay)
-            video_player = widget::row::with_children(vec![
-                widget::space::horizontal().into(),
-                widget::container(col.push(widget::container(video_player).height(control_height)))
-                    .width(320)
-                    .into(),
-                widget::space::horizontal().into(),
-            ])
-            .into();
+    /// What is shown for sound alone.
+    fn cover(&self, cx: &mut Context<Self>) -> Div {
+        let color = rgba(CosmicTheme::get(cx).background(false).on);
+        let meta = &self.mpris_meta;
+        let art = match &self.album_art_opt {
+            Some(art) => Some(
+                img(art.path().to_path_buf())
+                    .size(px(256.0))
+                    .object_fit(ObjectFit::ScaleDown)
+                    .into_any_element(),
+            ),
+            None => cosmic_gpui::lookup_icon("audio-x-generic-symbolic")
+                .map(|path| cosmic_gpui::icon(path, px(256.0), color)),
+        };
+        let title = if meta.title.is_empty() {
+            fl!("untitled")
+        } else {
+            meta.title.clone()
+        };
+        let artists = if meta.artists.is_empty() {
+            vec![fl!("unknown-author")]
+        } else {
+            meta.artists.clone()
+        };
+        let album = (!meta.album.is_empty()).then(|| fl!("album", album = meta.album.as_str()));
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(8.0))
+            // Keeps clear of the controls.
+            .pb(px(56.0))
+            .children(art)
+            .child(cosmic_gpui::title4(title))
+            .children(artists)
+            .children(album)
+            .children(meta.album_year_opt.map(|year| year.to_string()))
+    }
+
+    fn volume_icon(&self) -> (&'static str, &'static str) {
+        let (muted, volume) = self
+            .video_opt
+            .as_ref()
+            .map_or((false, 1.0), |video| (video.muted(), video.volume()));
+        if muted {
+            ("audio-volume-muted-symbolic", "🔇")
+        } else if volume >= 2.0 / 3.0 {
+            ("audio-volume-high-symbolic", "🔊")
+        } else if volume >= 1.0 / 3.0 {
+            ("audio-volume-medium-symbolic", "🔉")
+        } else {
+            ("audio-volume-low-symbolic", "🔈")
         }
+    }
 
-        let mouse_area = widget::mouse_area(video_player)
-            .on_press(Message::VideoAreaClick)
-            .on_double_press(Message::Fullscreen);
-
-        let mut popover = widget::popover(mouse_area).position(widget::popover::Position::Bottom);
-        let mut popup_items = Vec::<Element<_>>::with_capacity(3);
-        if let Some(dropdown) = self.dropdown_opt {
-            let mut items = Vec::<Element<_>>::new();
-            match dropdown {
-                DropdownKind::Audio => {
-                    items.push(
-                        widget::row::with_children(vec![
-                            widget::button::icon(
-                                widget::icon::from_name({
-                                    if muted {
-                                        "audio-volume-muted-symbolic"
-                                    } else {
-                                        if volume >= (2.0 / 3.0) {
-                                            "audio-volume-high-symbolic"
-                                        } else if volume >= (1.0 / 3.0) {
-                                            "audio-volume-medium-symbolic"
-                                        } else {
-                                            "audio-volume-low-symbolic"
-                                        }
+    /// The panel above the controls.
+    fn dropdown(&self, kind: DropdownKind, cx: &mut Context<Self>) -> Stateful<Div> {
+        let theme = CosmicTheme::get(cx);
+        let component = &theme.background(false).component;
+        let hover = rgba(component.hover);
+        let accent = rgba(theme.accent_text_color());
+        let (base, on) = (rgba(component.base), rgba(component.on));
+        let divider = rgba(component.divider);
+        let corner = radius(theme.radius_s());
+        let choice = move |group: &'static str, index: usize, label: String, active: bool| {
+            div()
+                .id((group, index))
+                .tab_index(0)
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(8.0))
+                .px(px(12.0))
+                .py(px(6.0))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .when(active, |row| {
+                    row.text_color(accent).font_weight(gpui::FontWeight::BOLD)
+                })
+                .child(div().w(px(16.0)).flex_none().when(active, |mark| {
+                    mark.child(cosmic_gpui::symbol("object-select-symbolic", "✓", accent))
+                }))
+                .child(div().min_w_0().truncate().child(label))
+        };
+        let panel = div()
+            .id("dropdown")
+            .flex()
+            .flex_col()
+            .w(px(240.0))
+            .max_h(px(320.0))
+            .py(px(4.0))
+            .rounded(corner)
+            .border_1()
+            .border_color(divider)
+            .bg(base)
+            .text_color(on)
+            .overflow_y_scroll()
+            .occlude();
+        match kind {
+            DropdownKind::Audio => {
+                let volume = self.video_opt.as_ref().map_or(0.0, Video::volume);
+                let (name, fallback) = self.volume_icon();
+                let player = cx.weak_entity();
+                panel.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .px(px(12.0))
+                        .child(
+                            icon_button("mute", name, fallback, cx).on_click(cx.listener(
+                                |player, _, _, cx| {
+                                    if let Some(video) = &player.video_opt {
+                                        video.set_muted(!video.muted());
+                                        player.update_controls(true, cx);
                                     }
-                                })
-                                .size(16),
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                        .child(Slider::new("volume", volume as f32).on_change(
+                            move |value, _, cx| {
+                                let _ = player.update(cx, |player, cx| {
+                                    player.set_volume(f64::from(value), cx)
+                                });
+                            },
+                        )),
+                )
+            }
+            DropdownKind::Speed => {
+                panel.children(SPEEDS.iter().enumerate().map(|(index, &speed)| {
+                    let label = format!("{speed:.2}");
+                    let label = label.trim_end_matches('0').trim_end_matches('.');
+                    let active = (self.playback_speed - speed).abs() < 0.01;
+                    choice("speed", index, format!("{label}x"), active)
+                        .on_click(cx.listener(move |player, _, _, cx| player.set_speed(speed, cx)))
+                }))
+            }
+            DropdownKind::Subtitle => {
+                let heading = |text: String| cosmic_gpui::heading(text).px(px(12.0)).py(px(6.0));
+                let mut panel = panel;
+                if !self.audio_codes.is_empty() {
+                    panel = panel.child(heading(fl!("audio"))).children(
+                        self.audio_codes.iter().enumerate().map(|(index, name)| {
+                            let active = usize::try_from(self.current_audio) == Ok(index);
+                            choice("audio", index, name.clone(), active).on_click(
+                                cx.listener(move |player, _, _, cx| player.set_audio(index, cx)),
                             )
-                            .on_press(Message::AudioToggle)
-                            .into(),
-                            Slider::new(0.0..=1.0, volume, Message::AudioVolume)
-                                .step(0.01)
-                                .into(),
-                        ])
-                        .align_y(Alignment::Center)
-                        .into(),
+                        }),
                     );
                 }
-                DropdownKind::Speed => {
-                    for &speed in &[0.75f64, 1.0, 1.25, 1.5, 1.75, 2.0, 2.25] {
-                        let s = format!("{:.2}", speed);
-                        let speed_str =
-                            format!("{}x", s.trim_end_matches('0').trim_end_matches('.'));
-                        let is_active = (self.playback_speed - speed).abs() < 0.01;
-
-                        let icon: Element<_> = if is_active {
-                            widget::icon::from_name("object-select-symbolic")
-                                .size(16)
-                                .into()
-                        } else {
-                            widget::container(widget::space::horizontal())
-                                .width(Length::Fixed(16.0))
-                                .into()
-                        };
-
-                        let label: Element<_> = if is_active {
-                            widget::text(speed_str).font(font::bold()).into()
-                        } else {
-                            widget::text(speed_str).into()
-                        };
-
-                        let row_content = widget::row::with_children(vec![icon, label])
-                            .spacing(space_xs)
-                            .align_y(Alignment::Center);
-
-                        let content: Element<_> = if is_active {
-                            widget::container(row_content)
-                                .class(theme::Container::custom(|theme| {
-                                    let accent: Color = theme.cosmic().accent_color().into();
-                                    widget::container::Style {
-                                        icon_color: Some(accent),
-                                        text_color: Some(accent),
-                                        ..Default::default()
-                                    }
-                                }))
-                                .into()
-                        } else {
-                            row_content.into()
-                        };
-
-                        items.push(
-                            widget::button::custom(content)
-                                .width(Length::Fill)
-                                .padding([12.0f32, 8.0f32])
-                                .class(theme::Button::MenuItem)
-                                .on_press(Message::PlaybackSpeed(speed))
-                                .into(),
-                        );
-                    }
-                }
-                DropdownKind::Subtitle => {
-                    if !self.audio_codes.is_empty() {
-                        items.push(widget::text::heading(fl!("audio")).into());
-                        items.push(
-                            widget::dropdown(
-                                &self.audio_codes,
-                                usize::try_from(self.current_audio).ok(),
-                                Message::AudioCode,
+                if !self.text_codes.is_empty() {
+                    panel = panel.child(heading(fl!("subtitles"))).children(
+                        self.text_codes.iter().enumerate().map(|(index, code)| {
+                            let active = code.id == self.current_text;
+                            choice("text", index, code.name.clone(), active).on_click(
+                                cx.listener(move |player, _, _, cx| player.set_text(index, cx)),
                             )
-                            .into(),
-                        );
-                    }
-                    if !self.text_codes.is_empty() {
-                        items.push(widget::text::heading(fl!("subtitles")).into());
-                        items.push(
-                            widget::dropdown(
-                                &self.text_codes,
-                                self.text_codes
-                                    .iter()
-                                    .position(|x| x.id == self.current_text),
-                                Message::TextCode,
-                            )
-                            .into(),
-                        );
-                    }
-                }
-            }
-
-            let use_padding = !matches!(dropdown, DropdownKind::Speed);
-            let mut column = widget::column::with_capacity(items.len());
-            for item in items {
-                column = column.push(if use_padding {
-                    widget::container(item).padding([space_xxs, space_m]).into()
-                } else {
-                    item
-                });
-            }
-
-            popup_items.push(
-                widget::row::with_children(vec![
-                    widget::space::horizontal().into(),
-                    widget::mouse_area(
-                        widget::container(column)
-                            .padding(1)
-                            //TODO: move style to libcosmic
-                            .class(theme::Container::custom(|theme| {
-                                let cosmic = theme.cosmic();
-                                let component = &cosmic.background(theme.transparent).component;
-                                widget::container::Style {
-                                    icon_color: Some(component.on.into()),
-                                    text_color: Some(component.on.into()),
-                                    background: Some(Background::Color(component.base.into())),
-                                    border: Border {
-                                        radius: 8.0.into(),
-                                        width: 1.0,
-                                        color: component.divider.into(),
-                                    },
-                                    ..Default::default()
-                                }
-                            }))
-                            .width(Length::Fixed(240.0)),
-                    )
-                    .on_press(Message::ShowControls)
-                    .into(),
-                ])
-                .into(),
-            );
-        }
-        if self.controls {
-            let mut row = widget::row::with_capacity(9)
-                .align_y(Alignment::Center)
-                .spacing(space_xxs)
-                .push(
-                    if self
-                        .video_opt
-                        .as_ref()
-                        .is_none_or(|video| video.has_video())
-                    {
-                        widget::button::icon(
-                            widget::icon::from_svg_bytes(JUMP_BACKWARD_ICON).symbolic(true),
-                        )
-                        .on_press(Message::SeekRelative(-10.0))
-                    } else {
-                        widget::button::icon(
-                            widget::icon::from_name("media-skip-backward-symbolic").size(16),
-                        )
-                        .on_press(Message::PlayPrev)
-                    },
-                );
-            row = row.push(
-                widget::button::icon(
-                    if self.video_opt.as_ref().is_none_or(|video| video.paused()) {
-                        widget::icon::from_name("media-playback-start-symbolic").size(16)
-                    } else {
-                        widget::icon::from_name("media-playback-pause-symbolic").size(16)
-                    },
-                )
-                .on_press(Message::PlayPause),
-            );
-
-            row = row.push(
-                if self
-                    .video_opt
-                    .as_ref()
-                    .is_none_or(|video| video.has_video())
-                {
-                    widget::button::icon(
-                        widget::icon::from_svg_bytes(JUMP_FORWARD_ICON).symbolic(true),
-                    )
-                    .on_press(Message::SeekRelative(10.0))
-                } else {
-                    widget::button::icon(
-                        widget::icon::from_name("media-skip-forward-symbolic").size(16),
-                    )
-                    .on_press(Message::PlayNext)
-                },
-            );
-
-            row = row.push(widget::tooltip(
-                widget::button::icon(
-                    widget::icon::from_name(match self.flags.config_state.player_state.repeat {
-                        RepeatState::Disabled => "media-playlist-no-repeat-symbolic",
-                        RepeatState::Track => "media-playlist-repeat-song-symbolic",
-                    })
-                    .size(16),
-                )
-                .on_press(Message::RepeatToggled(
-                    match self.flags.config_state.player_state.repeat {
-                        RepeatState::Disabled => RepeatState::Track,
-                        RepeatState::Track => RepeatState::Disabled,
-                    },
-                )),
-                widget::text(match self.flags.config_state.player_state.repeat {
-                    RepeatState::Disabled => fl!("repeat-disabled"),
-                    RepeatState::Track => fl!("repeat-track"),
-                }),
-                widget::tooltip::Position::Top,
-            ));
-            if self.core.is_condensed() {
-                row = row.push(widget::space::horizontal());
-            } else {
-                row = row
-                    .push(widget::text(format_time(self.position)).font(font::mono()))
-                    .push(
-                        Slider::new(0.0..=self.duration, self.position, Message::Seek)
-                            .step(0.1)
-                            .on_release(Message::SeekRelease),
-                    )
-                    .push(
-                        widget::text(format_time(self.duration - self.position)).font(font::mono()),
+                        }),
                     );
+                }
+                panel
             }
-            row = row
-                .push(
-                    widget::button::icon(
-                        widget::icon::from_name("media-view-subtitles-symbolic").size(16),
-                    )
-                    .on_press(Message::DropdownToggle(DropdownKind::Subtitle)),
-                )
-                .push(
-                    widget::button::icon(
-                        widget::icon::from_svg_bytes(PLAYBACK_SPEED_ICON).symbolic(true),
-                    )
-                    .on_press(Message::DropdownToggle(DropdownKind::Speed)),
-                )
-                .push(
-                    widget::button::icon(
-                        widget::icon::from_name("view-fullscreen-symbolic").size(16),
-                    )
-                    .on_press(Message::Fullscreen),
-                )
-                .push(
-                    //TODO: scroll up/down on icon to change volume
-                    widget::button::icon(
-                        widget::icon::from_name({
-                            if muted {
-                                "audio-volume-muted-symbolic"
-                            } else {
-                                if volume >= (2.0 / 3.0) {
-                                    "audio-volume-high-symbolic"
-                                } else if volume >= (1.0 / 3.0) {
-                                    "audio-volume-medium-symbolic"
-                                } else {
-                                    "audio-volume-low-symbolic"
-                                }
-                            }
+        }
+    }
+
+    fn controls(&self, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
+        let theme = CosmicTheme::get(cx);
+        let base = rgba(theme.background(false).base);
+        let on = rgba(theme.background(false).on);
+        let hover = rgba(theme.text_button.hover);
+        let corner = radius(theme.radius_xl());
+        // A button showing one of this app's own icons.
+        let own = |id: &'static str, path: &'static str| {
+            div()
+                .id(id)
+                .tab_index(0)
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .size(px(32.0))
+                .rounded(corner)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .child(svg().path(path).size(px(16.0)).text_color(on))
+        };
+        let has_video = self.video_opt.as_ref().is_none_or(Video::has_video);
+        let paused = self.video_opt.as_ref().is_none_or(Video::paused);
+        let condensed = window.viewport_size().width < px(600.0);
+
+        let back = if has_video {
+            own("back", "jump-backward")
+                .on_click(cx.listener(|player, _, _, cx| player.seek_relative(-10.0, cx)))
+        } else {
+            icon_button("back", "media-skip-backward-symbolic", "⏮", cx)
+                .on_click(cx.listener(|player, _, window, cx| player.play_prev(window, cx)))
+        };
+        let play = if paused {
+            icon_button("play", "media-playback-start-symbolic", "▶", cx)
+        } else {
+            icon_button("play", "media-playback-pause-symbolic", "⏸", cx)
+        }
+        .on_click(cx.listener(|player, _, _, cx| player.set_playing(None, cx)));
+        let forward = if has_video {
+            own("forward", "jump-forward")
+                .on_click(cx.listener(|player, _, _, cx| player.seek_relative(10.0, cx)))
+        } else {
+            icon_button("forward", "media-skip-forward-symbolic", "⏭", cx)
+                .on_click(cx.listener(|player, _, window, cx| player.play_next(window, cx)))
+        };
+        let repeat = self.flags.config_state.player_state.repeat;
+        let (repeat_icon, repeat_text, next_repeat) = match repeat {
+            RepeatState::Disabled => ("media-playlist-no-repeat-symbolic", "⇥", RepeatState::Track),
+            RepeatState::Track => (
+                "media-playlist-repeat-song-symbolic",
+                "⟳",
+                RepeatState::Disabled,
+            ),
+        };
+        let repeat = icon_button("repeat", repeat_icon, repeat_text, cx)
+            .on_click(cx.listener(move |player, _, _, cx| player.set_repeat(next_repeat, cx)));
+
+        let timeline = |cx: &mut Context<Self>| {
+            let change = cx.weak_entity();
+            let release = cx.weak_entity();
+            let duration = self.duration;
+            let fraction = if duration > 0.0 {
+                (self.position / duration) as f32
+            } else {
+                0.0
+            };
+            let time = |seconds: f64| {
+                div()
+                    .flex_none()
+                    .font_family("monospace")
+                    .child(format_time(seconds))
+            };
+            div()
+                .flex()
+                .flex_1()
+                .items_center()
+                .gap(px(8.0))
+                .child(time(self.position))
+                .child(
+                    Slider::new("position", fraction)
+                        .on_change(move |value, _, cx| {
+                            let _ = change.update(cx, |player, cx| {
+                                player.scrub(f64::from(value) * duration, cx)
+                            });
                         })
-                        .size(16),
-                    )
-                    .on_press(Message::DropdownToggle(DropdownKind::Audio)),
-                );
-            popup_items.push(
-                widget::mouse_area(
-                    widget::container(row)
-                        .padding([space_xxs, space_xs])
-                        .class(theme::Container::WindowBackground),
+                        .on_release(move |_, cx| {
+                            let _ = release.update(cx, |player, cx| player.scrub_end(cx));
+                        }),
                 )
-                .on_press(Message::ShowControls)
-                .into(),
+                .child(time(self.duration - self.position))
+        };
+
+        let (volume_icon, volume_text) = self.volume_icon();
+        let mut row = div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .px(px(12.0))
+            .py(px(8.0))
+            .child(back)
+            .child(play)
+            .child(forward)
+            .child(repeat);
+        row = if condensed {
+            row.child(div().flex_1())
+        } else {
+            row.child(timeline(cx))
+        };
+        row = row
+            .child(
+                icon_button("subtitles", "media-view-subtitles-symbolic", "CC", cx).on_click(
+                    cx.listener(|player, _, _, cx| {
+                        player.toggle_dropdown(DropdownKind::Subtitle, cx)
+                    }),
+                ),
+            )
+            .child(own("speed", "playback-speed").on_click(
+                cx.listener(|player, _, _, cx| player.toggle_dropdown(DropdownKind::Speed, cx)),
+            ))
+            .child(
+                icon_button("fullscreen", "view-fullscreen-symbolic", "⛶", cx)
+                    .on_click(cx.listener(|_, _, window, _| window.toggle_fullscreen())),
+            )
+            .child(
+                //TODO: scroll up/down on icon to change volume
+                icon_button("audio", volume_icon, volume_text, cx).on_click(
+                    cx.listener(|player, _, _, cx| player.toggle_dropdown(DropdownKind::Audio, cx)),
+                ),
             );
 
-            if self.core.is_condensed() {
-                popup_items.push(
-                    widget::mouse_area(
-                        widget::container(
-                            widget::row::with_capacity(3)
-                                .align_y(Alignment::Center)
-                                .spacing(space_xxs)
-                                .push(widget::text(format_time(self.position)).font(font::mono()))
-                                .push(
-                                    Slider::new(0.0..=self.duration, self.position, Message::Seek)
-                                        .step(0.1)
-                                        .on_release(Message::SeekRelease),
-                                )
-                                .push(
-                                    widget::text(format_time(self.duration - self.position))
-                                        .font(font::mono()),
-                                ),
-                        )
-                        .padding([space_xxs, space_xs])
-                        .class(theme::Container::WindowBackground),
-                    )
-                    .on_press(Message::ShowControls)
-                    .into(),
-                );
+        let second = condensed.then(|| div().flex().px(px(12.0)).pb(px(8.0)).child(timeline(cx)));
+        div()
+            .id("controls")
+            .flex()
+            .flex_col()
+            .occlude()
+            .bg(base)
+            .text_color(on)
+            .on_hover(cx.listener(|player, hovered, _, cx| {
+                player.controls_hovered = *hovered;
+                player.update_controls(*hovered, cx);
+            }))
+            .child(row)
+            .children(second)
+    }
+
+    /// The picture, or what stands in for it, with the controls over it.
+    fn stage(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let stage = div().flex_1().min_w_0().relative().flex().flex_col();
+        let Some(video) = &self.video_opt else {
+            return stage.child(self.empty(cx));
+        };
+        let has_video = video.has_video();
+        let content = if has_video {
+            div().size_full().bg(gpui::black()).children(
+                self.picture
+                    .clone()
+                    .map(|picture| img(picture).size_full().object_fit(ObjectFit::Contain)),
+            )
+        } else {
+            self.cover(cx)
+        };
+        let video_area = div()
+            .id("video-area")
+            .size_full()
+            .child(content)
+            .on_scroll(cx.listener(|player, event, _, cx| player.scrolled(event, cx)))
+            .on_click(cx.listener(|player, event: &gpui::ClickEvent, window, cx| {
+                if event.click_count() == 2 {
+                    // Undo what the first click did.
+                    player.set_playing(None, cx);
+                    window.toggle_fullscreen();
+                } else if player.dropdown_opt.take().is_none() {
+                    player.set_playing(None, cx);
+                }
+                cx.notify();
+            }));
+        let dropdown = self.dropdown_opt.map(|kind| {
+            div()
+                .flex()
+                .justify_end()
+                .px(px(8.0))
+                .pb(px(8.0))
+                .child(self.dropdown(kind, cx))
+        });
+        let overlay = div()
+            .absolute()
+            .bottom_0()
+            .left_0()
+            .right_0()
+            .flex()
+            .flex_col()
+            .children(dropdown)
+            .when(self.controls, |overlay| {
+                overlay.child(self.controls(window, cx))
+            });
+        stage.child(video_area).child(overlay)
+    }
+}
+
+impl Focusable for Player {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for Player {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let fullscreen = window.is_fullscreen();
+        if self.mpris_state.fullscreen != fullscreen {
+            self.mpris_state.fullscreen = fullscreen;
+            if let Some(events) = &self.mpris_events {
+                let _ = events.send(MprisEvent::State(self.mpris_state.clone()));
             }
         }
-        if !popup_items.is_empty() {
-            popover = popover.popup(
-                widget::mouse_area(widget::column::with_children(popup_items))
-                    .on_enter(Message::ControlsHoverEnter)
-                    .on_exit(Message::ControlsHoverExit),
-            );
-        }
-
-        widget::container(popover)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .class(theme::Container::Custom(Box::new(move |_theme| {
-                let mut appearance =
-                    widget::container::Style::default().background(background_color);
-                if let Some(text_color) = text_color_opt {
-                    appearance.text_color = Some(text_color);
+        // With a video playing, the header goes away with the controls.
+        let header = (self.controls && !fullscreen).then(|| self.header(window, cx));
+        let sidebar = (self.sidebar && !fullscreen).then(|| self.sidebar(cx));
+        let body = div()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .children(sidebar)
+            .child(self.stage(window, cx));
+        window_frame(cx)
+            .key_context(CONTEXT)
+            .track_focus(&self.focus)
+            .on_mouse_move(cx.listener(|player, _, _, cx| player.update_controls(true, cx)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|player, _, window, cx| {
+                    if window.focused(cx).is_none() {
+                        window.focus(&player.focus, cx);
+                    }
+                }),
+            )
+            .on_action(cx.listener(|player, _: &PlayPause, _, cx| player.set_playing(None, cx)))
+            .on_action(cx.listener(|_, _: &Fullscreen, window, _| window.toggle_fullscreen()))
+            .on_action(
+                cx.listener(|player, _: &SeekBackward, _, cx| player.seek_relative(-10.0, cx)),
+            )
+            .on_action(cx.listener(|player, _: &SeekForward, _, cx| player.seek_relative(10.0, cx)))
+            .on_action(cx.listener(|player, _: &NextFrame, _, cx| player.next_frame(cx)))
+            .on_action(cx.listener(|player, _: &PreviousFrame, _, cx| player.previous_frame(cx)))
+            .on_action(cx.listener(|player, _: &AbRepeat, _, cx| player.step_ab_repeat(cx)))
+            .on_action(cx.listener(|player, _: &Dismiss, window, cx| {
+                if player.menu.read(cx).is_open() {
+                    player.menu.update(cx, |menu, cx| menu.close(cx));
+                } else if player.dropdown_opt.take().is_none() && window.is_fullscreen() {
+                    window.toggle_fullscreen();
                 }
-                appearance
-            })))
-            .into()
+                cx.notify();
+            }))
+            .on_action(
+                cx.listener(|player, _: &FileOpen, window, cx| player.choose(false, window, cx)),
+            )
+            .on_action(cx.listener(|player, _: &FileClose, _, cx| player.close(cx)))
+            .on_action(cx.listener(|player, _: &FileClearRecents, _, cx| {
+                player.flags.config_state.recent_files.clear();
+                player.save_config_state();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|player, action: &FileOpenRecent, window, cx| {
+                if let Some(url) = player.flags.config_state.recent_files.get(action.0) {
+                    player.load_url(url.clone(), window, cx);
+                }
+            }))
+            .on_action(
+                cx.listener(|player, _: &FolderOpen, window, cx| player.choose(true, window, cx)),
+            )
+            .on_action(cx.listener(|player, action: &FolderClose, _, cx| {
+                player.close_project(action.0);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|player, action: &FolderOpenRecent, _, cx| {
+                if let Some(path) = player.flags.config_state.recent_projects.get(action.0) {
+                    player.open_project(path.clone());
+                }
+                cx.notify();
+            }))
+            .on_action(cx.listener(|player, _: &FolderClearRecents, _, cx| {
+                player.flags.config_state.recent_projects.clear();
+                player.save_config_state();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|_, _: &Quit, window, _| window.remove_window()))
+            .children(header)
+            .child(body)
+            .children(resize_edges(window))
+    }
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+
+    let args = argparse::parse();
+
+    if let Some(output) = args.thumbnail_opt {
+        let Some(input) = args.url_opt else {
+            log::error!("thumbnailer can only handle exactly one URL");
+            process::exit(1);
+        };
+
+        match thumbnail::main(&input, &output, args.size_opt) {
+            Ok(()) => process::exit(0),
+            Err(err) => {
+                log::error!("failed to thumbnail '{}': {}", input, err);
+                process::exit(1);
+            }
+        }
     }
 
-    fn subscription(&self) -> Subscription<Self::Message> {
-        struct ConfigSubscription;
-        struct ConfigStateSubscription;
-        struct ThemeSubscription;
-
-        let mut subscriptions = vec![
-            event::listen_with(|event, _status, _window_id| match event {
-                Event::Keyboard(KeyEvent::KeyPressed {
-                    modifiers,
-                    physical_key,
-                    key,
-                    ..
-                }) => Some(Message::Key(modifiers, physical_key, key)),
-                Event::Mouse(MouseEvent::CursorMoved { .. }) => Some(Message::ShowControls),
-                Event::Mouse(MouseEvent::WheelScrolled { delta }) => Some(Message::Scrolled(delta)),
-                _ => None,
-            }),
-            cosmic_config::config_subscription(
-                TypeId::of::<ConfigSubscription>(),
-                Self::APP_ID.into(),
-                CONFIG_VERSION,
-            )
-            .map(|update| {
-                if !update.errors.is_empty() {
-                    log::debug!("errors loading config: {:?}", update.errors);
-                }
-                Message::Config(update.config)
-            }),
-            cosmic_config::config_state_subscription(
-                TypeId::of::<ConfigStateSubscription>(),
-                Self::APP_ID.into(),
-                CONFIG_VERSION,
-            )
-            .map(|update| {
-                if !update.errors.is_empty() {
-                    log::debug!("errors loading config state: {:?}", update.errors);
-                }
-                Message::ConfigState(update.config)
-            }),
-            cosmic_config::config_subscription::<_, cosmic_theme::ThemeMode>(
-                TypeId::of::<ThemeSubscription>(),
-                cosmic_theme::THEME_MODE_ID.into(),
-                cosmic_theme::ThemeMode::version(),
-            )
-            .map(|update| {
-                if !update.errors.is_empty() {
-                    log::debug!("errors loading theme mode: {:?}", update.errors);
-                }
-                Message::SystemThemeModeChange(update.config)
-            }),
-        ];
-        if self.video_opt.as_ref().is_some_and(|v| {
-            ((!v.eos() && !v.paused()) || self.ab_repeat.is_some()) && !v.has_video()
-        }) {
-            subscriptions.push(
-                cosmic::iced::time::every(Duration::from_millis(64)).map(|_| Message::NewFrame),
-            );
+    #[cfg(all(unix, not(target_os = "redox")))]
+    match fork::daemon(true, true) {
+        Ok(fork::Fork::Child) => (),
+        Ok(fork::Fork::Parent(_child_pid)) => process::exit(0),
+        Err(err) => {
+            eprintln!("failed to daemonize: {:?}", err);
+            process::exit(1);
         }
-
-        #[cfg(feature = "mpris-server")]
-        {
-            subscriptions.push(mpris::subscription());
-        }
-
-        Subscription::batch(subscriptions)
     }
+
+    localize::localize();
+
+    let config = match cosmic_config::Config::new(APP_ID, CONFIG_VERSION) {
+        Ok(config_handler) => match Config::get_entry(&config_handler) {
+            Ok(ok) => ok,
+            Err((errs, config)) => {
+                log::error!("errors loading config: {:?}", errs);
+                config
+            }
+        },
+        Err(err) => {
+            log::error!("failed to create config handler: {}", err);
+            Config::default()
+        }
+    };
+
+    let (config_state_handler, config_state) =
+        match cosmic_config::Config::new_state(APP_ID, CONFIG_VERSION) {
+            Ok(config_state_handler) => {
+                let config_state = ConfigState::get_entry(&config_state_handler).unwrap_or_else(
+                    |(errs, config_state)| {
+                        log::info!("errors loading config_state: {:?}", errs);
+                        config_state
+                    },
+                );
+                (Some(config_state_handler), config_state)
+            }
+            Err(err) => {
+                log::error!("failed to create config_state handler: {}", err);
+                (None, ConfigState::default())
+            }
+        };
+
+    let flags = Flags {
+        config,
+        config_state_handler,
+        config_state,
+        url_opt: args.url_opt,
+        urls: args.urls,
+    };
+
+    // For D-Bus, which the portals and MPRIS are spoken over.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()?;
+    let handle = runtime.handle().clone();
+
+    gpui_platform::application()
+        .with_assets(Assets)
+        .with_quit_mode(QuitMode::LastWindowClosed)
+        .run(move |cx: &mut App| {
+            CosmicTheme::set_mode(flags.config.app_theme.mode(), cx);
+            CosmicTheme::follow_changes(cx);
+            bind_keys(cx);
+
+            let bounds = Bounds::centered(None, size(px(1024.0), px(768.0)), cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(360.0), px(180.0))),
+                window_decorations: Some(WindowDecorations::Client),
+                app_id: Some(APP_ID.into()),
+                titlebar: None,
+                ..Default::default()
+            };
+            let opened = cx.open_window(options, |window, cx| {
+                window.set_window_title(&fl!("xdg-name"));
+                cx.new(|cx| Player::new(flags, handle, window, cx))
+            });
+            // Without a window there is nothing to close, so quit instead of lingering.
+            cx.spawn(async move |cx| {
+                if let Err(error) = opened.await {
+                    log::error!("failed to open the window: {error:#}");
+                    cx.update(|cx| cx.quit());
+                }
+            })
+            .detach();
+            cx.activate(true);
+        });
+
+    Ok(())
 }

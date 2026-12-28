@@ -1,16 +1,14 @@
-use cosmic::iced::futures::{self, SinkExt, Stream};
-use cosmic::iced::{Subscription, stream};
+use futures::channel::mpsc::UnboundedSender;
 use mpris_server::zbus::{Result, fdo};
 use mpris_server::{
     LoopStatus, Metadata, PlaybackRate, PlaybackStatus, PlayerInterface, Property, RootInterface,
     Server, Signal, Time, TrackId, Volume,
 };
-use std::any::TypeId;
-use std::{future, process};
+use std::process;
 use tokio::sync::{Mutex, mpsc};
 
 use crate::config::RepeatState;
-use crate::{Message, MprisEvent, MprisMeta, MprisState};
+use crate::{Command, MprisEvent, MprisMeta, MprisState};
 
 impl MprisMeta {
     fn metadata(&self) -> Metadata {
@@ -68,18 +66,15 @@ impl MprisState {
 }
 
 pub struct Player {
-    msg_tx: Mutex<futures::channel::mpsc::Sender<Message>>,
+    commands: UnboundedSender<Command>,
     meta: Mutex<MprisMeta>,
     state: Mutex<MprisState>,
 }
 
 impl Player {
-    async fn message(&self, message: Message) -> fdo::Result<()> {
-        self.msg_tx
-            .lock()
-            .await
-            .send(message)
-            .await
+    fn send(&self, command: Command) -> fdo::Result<()> {
+        self.commands
+            .unbounded_send(command)
             .map_err(|err| fdo::Error::Failed(err.to_string()))
     }
 }
@@ -150,22 +145,22 @@ impl RootInterface for Player {
 impl PlayerInterface for Player {
     async fn next(&self) -> fdo::Result<()> {
         log::info!("Next");
-        self.message(Message::PlayNext).await
+        self.send(Command::Next)
     }
 
     async fn previous(&self) -> fdo::Result<()> {
         log::info!("Previous");
-        self.message(Message::PlayPrev).await
+        self.send(Command::Previous)
     }
 
     async fn pause(&self) -> fdo::Result<()> {
         log::info!("Pause");
-        self.message(Message::Pause).await
+        self.send(Command::Pause)
     }
 
     async fn play_pause(&self) -> fdo::Result<()> {
         log::info!("PlayPause");
-        self.message(Message::PlayPause).await
+        self.send(Command::PlayPause)
     }
 
     async fn stop(&self) -> fdo::Result<()> {
@@ -175,7 +170,7 @@ impl PlayerInterface for Player {
 
     async fn play(&self) -> fdo::Result<()> {
         log::info!("Play");
-        self.message(Message::Play).await
+        self.send(Command::Play)
     }
 
     async fn seek(&self, offset: Time) -> fdo::Result<()> {
@@ -211,7 +206,7 @@ impl PlayerInterface for Player {
             LoopStatus::None => RepeatState::Disabled,
             LoopStatus::Track | LoopStatus::Playlist => RepeatState::Track,
         };
-        self.message(Message::RepeatToggled(repeat_state)).await?;
+        self.send(Command::Repeat(repeat_state))?;
         Ok(())
     }
 
@@ -249,7 +244,7 @@ impl PlayerInterface for Player {
 
     async fn set_volume(&self, volume: Volume) -> Result<()> {
         log::info!("SetVolume({})", volume);
-        self.message(Message::AudioVolume(volume)).await?;
+        self.send(Command::Volume(volume))?;
         Ok(())
     }
 
@@ -377,89 +372,69 @@ impl PlaylistsInterface for Player {
 }
 */
 
-fn watcher_stream() -> impl Stream<Item = Message> {
-    stream::channel(
-        5,
-        move |mut msg_tx: futures::channel::mpsc::Sender<Message>| async move {
-            let (event_tx, mut event_rx) = mpsc::unbounded_channel();
-            let meta: MprisMeta = MprisMeta::default();
-            let state: MprisState = MprisState::default();
-            msg_tx
-                .send(Message::MprisChannel(
-                    Box::new(meta.clone()),
-                    state.clone(),
-                    event_tx,
-                ))
-                .await
-                .unwrap();
-            match Server::new(
-                &format!("org.mpris.MediaPlayer2.cosmic-player.pid{}", process::id()),
-                Player {
-                    msg_tx: Mutex::new(msg_tx),
-                    meta: Mutex::new(meta),
-                    state: Mutex::new(state),
-                },
-            )
-            .await
-            {
-                Ok(server) => {
-                    log::info!("running mpris server");
-                    while let Some(event) = event_rx.recv().await {
-                        let mut props = Vec::new();
-                        let mut sigs = Vec::new();
-                        match event {
-                            MprisEvent::Meta(new) => {
-                                let mut old = server.imp().meta.lock().await;
-                                let new_metadata = new.metadata();
-                                if new_metadata != old.metadata() {
-                                    props.push(Property::Metadata(new_metadata));
-                                }
-                                *old = *new;
-                            }
-                            MprisEvent::State(new) => {
-                                let mut old = server.imp().state.lock().await;
-                                if new.fullscreen != old.fullscreen {
-                                    props.push(Property::Fullscreen(new.fullscreen));
-                                }
-                                let new_playback_status = new.playback_status();
-                                if new_playback_status != old.playback_status() {
-                                    props.push(Property::PlaybackStatus(new_playback_status));
-                                }
-                                if new.volume != old.volume {
-                                    props.push(Property::Volume(new.volume));
-                                }
-                                if new.position_micros != old.position_micros {
-                                    sigs.push(Signal::Seeked {
-                                        position: Time::from_micros(new.position_micros),
-                                    });
-                                }
-                                let new_loop_status = new.loop_status();
-                                if new_loop_status != old.loop_status() {
-                                    props.push(Property::LoopStatus(new_loop_status));
-                                }
-                                *old = new;
-                            }
-                        }
-                        if !props.is_empty() {
-                            let _ = server.properties_changed(props).await;
-                        }
-                        for sig in sigs {
-                            let _ = server.emit(sig).await;
-                        }
-                    }
-                    future::pending().await
-                }
-                Err(err) => {
-                    log::warn!("failed to start mpris server: {err}");
-                    future::pending().await
-                }
-            }
+/// Offers the player on D-Bus until the app stops sending it events.
+pub async fn serve(
+    commands: UnboundedSender<Command>,
+    mut events: mpsc::UnboundedReceiver<MprisEvent>,
+) {
+    let server = match Server::new(
+        &format!("org.mpris.MediaPlayer2.cosmic-player.pid{}", process::id()),
+        Player {
+            commands,
+            meta: Mutex::new(MprisMeta::default()),
+            state: Mutex::new(MprisState::default()),
         },
     )
-}
-
-#[cold]
-pub fn subscription() -> Subscription<Message> {
-    struct MprisSubscription;
-    Subscription::run_with(TypeId::of::<MprisSubscription>(), |_| watcher_stream())
+    .await
+    {
+        Ok(server) => server,
+        Err(err) => {
+            log::warn!("failed to start mpris server: {err}");
+            return;
+        }
+    };
+    log::info!("running mpris server");
+    while let Some(event) = events.recv().await {
+        let mut props = Vec::new();
+        let mut sigs = Vec::new();
+        match event {
+            MprisEvent::Meta(new) => {
+                let mut old = server.imp().meta.lock().await;
+                let new_metadata = new.metadata();
+                if new_metadata != old.metadata() {
+                    props.push(Property::Metadata(new_metadata));
+                }
+                *old = *new;
+            }
+            MprisEvent::State(new) => {
+                let mut old = server.imp().state.lock().await;
+                if new.fullscreen != old.fullscreen {
+                    props.push(Property::Fullscreen(new.fullscreen));
+                }
+                let new_playback_status = new.playback_status();
+                if new_playback_status != old.playback_status() {
+                    props.push(Property::PlaybackStatus(new_playback_status));
+                }
+                if new.volume != old.volume {
+                    props.push(Property::Volume(new.volume));
+                }
+                if new.position_micros != old.position_micros {
+                    sigs.push(Signal::Seeked {
+                        position: Time::from_micros(new.position_micros),
+                    });
+                }
+                let new_loop_status = new.loop_status();
+                if new_loop_status != old.loop_status() {
+                    props.push(Property::LoopStatus(new_loop_status));
+                }
+                *old = new;
+            }
+        }
+        if !props.is_empty() {
+            let _ = server.properties_changed(props).await;
+        }
+        for sig in sigs {
+            let _ = server.emit(sig).await;
+        }
+    }
 }
