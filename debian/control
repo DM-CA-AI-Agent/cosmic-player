@@ -9,6 +9,7 @@ Build-Depends:
     libgstreamer1.0-dev,
     libgstreamer-plugins-base1.0-dev,
     libxkbcommon-dev,
+    libxkbcommon-x11-dev,
     pkg-config,
     rust-all,
 Standards-Version: 4.6.2
@@ -19,4 +20,8 @@ Architecture: amd64 arm64
 Depends: ${misc:Depends}, ${shlibs:Depends},
       gstreamer1.0-plugins-base,
       gstreamer1.0-plugins-good,
+      libfontconfig1,
+      libvulkan1,
+      libwayland-client0,
+Recommends: mesa-vulkan-drivers,
 Description: Cosmic Media Player

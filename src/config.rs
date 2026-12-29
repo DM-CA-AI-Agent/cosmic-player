@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use cosmic::cosmic_config::cosmic_config_derive::CosmicConfigEntry;
-use cosmic::cosmic_config::{self, CosmicConfigEntry};
-use cosmic::theme;
+use cosmic_config::CosmicConfigEntry;
+use cosmic_config::cosmic_config_derive::CosmicConfigEntry;
+use cosmic_gpui::Mode;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -17,11 +17,11 @@ pub enum AppTheme {
 }
 
 impl AppTheme {
-    pub fn theme(&self) -> theme::Theme {
+    pub fn mode(&self) -> Mode {
         match self {
-            Self::Dark => theme::Theme::dark(),
-            Self::Light => theme::Theme::light(),
-            Self::System => theme::system_preference(),
+            Self::Dark => Mode::Dark,
+            Self::Light => Mode::Light,
+            Self::System => Mode::System,
         }
     }
 }
