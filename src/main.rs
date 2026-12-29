@@ -917,6 +917,8 @@ impl Player {
             self.controls_time = Instant::now();
         } else if self.controls && self.controls_time.elapsed() > CONTROLS_TIMEOUT {
             self.controls = false;
+            // The pointer goes with the controls, and moving it brings both back.
+            cx.hide_cursor_until_mouse_moves();
         }
         if shown != self.controls {
             cx.notify();
